@@ -3,14 +3,12 @@ from __future__ import annotations
 from functools import lru_cache
 from pathlib import Path
 
-from dotenv import load_dotenv
 from google import genai
+from google.genai import types
 from llama_index.core.node_parser import SentenceSplitter
-from llama_index.readers.file import PDFReader
+from pypdf import PdfReader
 
 from config import get_settings
-
-load_dotenv()
 
 _PDF_MAGIC = b"%PDF-"
 
@@ -22,7 +20,7 @@ def get_gemini_client() -> genai.Client:
 
 
 def _get_splitter() -> SentenceSplitter:
-    return SentenceSplitter(chunk_size=1000, chunk_overlap=1)
+    return SentenceSplitter(chunk_size=1000, chunk_overlap=150)
 
 
 def _validate_pdf_path(path: str | Path) -> Path:
@@ -62,8 +60,8 @@ def _validate_pdf_path(path: str | Path) -> Path:
 
 def load_and_chunk_pdf(path: str | Path) -> list[str]:
     pdf_path = _validate_pdf_path(path)
-    docs = PDFReader().load_data(file=pdf_path)
-    texts = [doc.text.strip() for doc in docs if getattr(doc, "text", None)]
+    reader = PdfReader(str(pdf_path))
+    texts = [(page.extract_text() or "").strip() for page in reader.pages]
     splitter = _get_splitter()
 
     chunks: list[str] = []
@@ -79,7 +77,9 @@ def load_and_chunk_pdf(path: str | Path) -> list[str]:
     return chunks
 
 
-def embed_texts(texts: list[str]) -> list[list[float]]:
+def embed_texts(
+    texts: list[str], task_type: str = "RETRIEVAL_DOCUMENT"
+) -> list[list[float]]:
     cleaned_texts = [
         text.strip() for text in texts if isinstance(text, str) and text.strip()
     ]
@@ -90,26 +90,33 @@ def embed_texts(texts: list[str]) -> list[list[float]]:
     client = get_gemini_client()
     embeddings: list[list[float]] = []
 
-    for text in cleaned_texts:
+    # Batch 100 at a time: far fewer round-trips than one call per chunk.
+    for start in range(0, len(cleaned_texts), 100):
+        batch = cleaned_texts[start : start + 100]
         response = client.models.embed_content(
             model=settings.embedding_model,
-            contents=text,
+            contents=batch,
+            config=types.EmbedContentConfig(
+                output_dimensionality=settings.embedding_dim,
+                task_type=task_type,
+            ),
         )
 
-        if not response.embeddings:
-            raise ValueError("Embedding response did not contain any embeddings.")
+        if not response.embeddings or len(response.embeddings) != len(batch):
+            raise ValueError("Embedding response did not contain one vector per text.")
 
-        values = response.embeddings[0].values
-        if values is None:
-            raise ValueError("Embedding response contained empty vector values.")
+        for embedding in response.embeddings:
+            values = embedding.values
+            if values is None:
+                raise ValueError("Embedding response contained empty vector values.")
 
-        vector = list(values)
-        if len(vector) != settings.embedding_dim:
-            raise ValueError(
-                f"Unexpected embedding dimension: got {len(vector)}, "
-                f"expected {settings.embedding_dim}."
-            )
+            vector = list(values)
+            if len(vector) != settings.embedding_dim:
+                raise ValueError(
+                    f"Unexpected embedding dimension: got {len(vector)}, "
+                    f"expected {settings.embedding_dim}."
+                )
 
-        embeddings.append(vector)
+            embeddings.append(vector)
 
     return embeddings

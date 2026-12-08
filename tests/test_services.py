@@ -1,0 +1,217 @@
+"""Tests for modules needing heavy deps (llama_index, qdrant_client).
+
+In the project's locked environment (uv/Docker) the real packages import
+fine. On machines where those native deps cannot load, minimal stand-ins
+are installed for the import-time names only, so the logic under test
+(delete ordering, embed config, truncation, PDF text extraction via
+pypdf) still runs. Stand-ins are never used when real imports succeed.
+"""
+
+import os
+import sys
+import types
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+
+def _stub(name, **attrs):
+    mod = types.ModuleType(name)
+    for key, value in attrs.items():
+        setattr(mod, key, value)
+    sys.modules[name] = mod
+    return mod
+
+
+class _StubSplitter:
+    def __init__(self, chunk_size=1000, chunk_overlap=0):
+        self.chunk_size = chunk_size
+
+    def split_text(self, text):
+        return [text[i : i + self.chunk_size] for i in range(0, len(text), self.chunk_size)]
+
+
+class _StubPDFReader:
+    def load_data(self, file=None):
+        raise AssertionError("stub PDFReader used; expected pypdf path")
+
+
+class _StubModel:
+    def __init__(self, **kwargs):
+        self.__dict__.update(kwargs)
+
+
+class _StubVectorParams:
+    def __init__(self, size=None, distance=None):
+        self.size = size
+        self.distance = distance
+
+
+class _StubDistance:
+    COSINE = "Cosine"
+
+
+def _install_stubs():
+    _stub("llama_index")
+    _stub("llama_index.core")
+    _stub("llama_index.core.node_parser", SentenceSplitter=_StubSplitter)
+    _stub("llama_index.readers")
+    _stub("llama_index.readers.file", PDFReader=_StubPDFReader)
+    _stub("qdrant_client", QdrantClient=object)
+    _stub(
+        "qdrant_client.models",
+        Distance=_StubDistance,
+        FieldCondition=_StubModel,
+        Filter=_StubModel,
+        FilterSelector=_StubModel,
+        MatchValue=_StubModel,
+        PointStruct=_StubModel,
+        VectorParams=_StubVectorParams,
+    )
+
+
+try:
+    import data_loader
+    import vector_db
+except ImportError:
+    _install_stubs()
+    import data_loader
+    import vector_db
+
+import config
+from vector_db import QdrantStorage
+
+
+class FakeQdrantClient:
+    def __init__(self, exists, size):
+        self.exists = exists
+        self.size = size
+        self.deleted = False
+        self.created = False
+
+    def collection_exists(self, name):
+        return self.exists
+
+    def get_collection(self, name):
+        vectors = SimpleNamespace(size=self.size)
+        params = SimpleNamespace(vectors=vectors)
+        return SimpleNamespace(config=SimpleNamespace(params=params))
+
+    def create_collection(self, collection_name, vectors_config):
+        self.created = True
+        self.exists = True
+        self.size = vectors_config.size
+
+    def delete(self, collection_name, points_selector):
+        self.deleted = True
+
+
+def make_storage(client, dim=768):
+    storage = QdrantStorage.__new__(QdrantStorage)
+    storage.collection = "docs"
+    storage.dim = dim
+    storage.client = client
+    return storage
+
+
+class DeleteBySourceTests(unittest.TestCase):
+    def test_dimension_mismatch_raises_before_any_delete(self):
+        client = FakeQdrantClient(exists=True, size=3072)
+        storage = make_storage(client, dim=768)
+        with self.assertRaises(ValueError):
+            storage.delete_by_source("doc.pdf")
+        self.assertFalse(client.deleted)
+
+    def test_missing_collection_is_created_then_delete_runs(self):
+        client = FakeQdrantClient(exists=False, size=None)
+        storage = make_storage(client)
+        storage.delete_by_source("doc.pdf")
+        self.assertTrue(client.created)
+        self.assertTrue(client.deleted)
+
+
+class FakeEmbedClient:
+    def __init__(self, dim):
+        self.dim = dim
+        self.calls = []
+        self.models = self
+
+    def embed_content(self, model=None, contents=None, config=None):
+        self.calls.append({"model": model, "contents": contents, "config": config})
+        embeddings = [SimpleNamespace(values=[0.1] * self.dim) for _ in contents]
+        return SimpleNamespace(embeddings=embeddings)
+
+
+class EmbedTextsTests(unittest.TestCase):
+    def test_passes_output_dimensionality_and_task_type(self):
+        fake = FakeEmbedClient(dim=768)
+        settings = SimpleNamespace(embedding_model="test-embed", embedding_dim=768)
+        with patch.object(data_loader, "get_gemini_client", return_value=fake), patch.object(
+            data_loader, "get_settings", return_value=settings
+        ):
+            result = data_loader.embed_texts(["hello"], task_type="RETRIEVAL_QUERY")
+        self.assertEqual(len(result[0]), 768)
+        call = fake.calls[0]
+        self.assertEqual(call["config"].output_dimensionality, 768)
+        self.assertIn("RETRIEVAL_QUERY", str(call["config"].task_type))
+
+
+def _minimal_pdf() -> bytes:
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R "
+        b"/Resources << /Font << /F1 5 0 R >> >> >>",
+        b"<< /Length 35 >>\nstream\nBT /F1 24 Tf 100 700 Td (Hello RAG) Tj ET\nendstream",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    ]
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = []
+    for i, body in enumerate(objects, start=1):
+        offsets.append(len(out))
+        out += f"{i} 0 obj\n".encode() + body + b"\nendobj\n"
+    xref_pos = len(out)
+    out += f"xref\n0 {len(objects) + 1}\n".encode()
+    out += b"0000000000 65535 f \n"
+    for off in offsets:
+        out += f"{off:010d} 00000 n \n".encode()
+    out += (
+        f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\n"
+        f"startxref\n{xref_pos}\n%%EOF\n"
+    ).encode()
+    return bytes(out)
+
+
+class LoadAndChunkPdfTests(unittest.TestCase):
+    def test_extracts_text_from_minimal_pdf(self):
+        with patch.dict(os.environ, {"GOOGLE_API_KEY": "test-key"}):
+            config.get_settings.cache_clear()
+            try:
+                settings = config.get_settings()
+                settings.uploads_dir.mkdir(parents=True, exist_ok=True)
+                pdf_path = settings.uploads_dir / "_unittest_sample.pdf"
+                pdf_path.write_bytes(_minimal_pdf())
+                try:
+                    chunks = data_loader.load_and_chunk_pdf(pdf_path)
+                finally:
+                    pdf_path.unlink(missing_ok=True)
+            finally:
+                config.get_settings.cache_clear()
+        self.assertTrue(any("Hello RAG" in chunk for chunk in chunks))
+
+
+class TruncateTests(unittest.TestCase):
+    def test_sources_track_kept_contexts(self):
+        with patch.dict(os.environ, {"GOOGLE_API_KEY": "test-key"}):
+            config.get_settings.cache_clear()
+            from main import _truncate_contexts_and_sources
+
+            contexts, sources = _truncate_contexts_and_sources(
+                ["a" * 10, "b" * 10, "c" * 10], ["s1", "s2", "s3"], 15
+            )
+        self.assertEqual(contexts, ["a" * 10, "b" * 5])
+        self.assertEqual(sources, ["s1", "s2"])
+
+
+if __name__ == "__main__":
+    unittest.main()

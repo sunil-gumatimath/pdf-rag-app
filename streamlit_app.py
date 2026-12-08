@@ -1,9 +1,11 @@
-import asyncio
+import json
+import logging
+import os
+import urllib.error
+import urllib.request
 import uuid
 from pathlib import Path
 
-import inngest
-import requests
 import streamlit as st
 from dotenv import load_dotenv
 
@@ -12,31 +14,59 @@ from custom_types import QueryPDFEventData
 
 load_dotenv()
 settings = ensure_runtime_ready()
+logger = logging.getLogger("streamlit_app")
 
 REQUEST_TIMEOUT_SECONDS = 5.0
 RUN_OUTPUT_TIMEOUT_SECONDS = 120.0
+INGEST_RUN_TIMEOUT_SECONDS = 600.0
 RUN_OUTPUT_POLL_INTERVAL_SECONDS = 0.5
 
 
 st.set_page_config(page_title="RAG Ingest PDF", page_icon="📄", layout="centered")
 
 
-@st.cache_resource
-def get_inngest_client() -> inngest.Inngest:
-    client_kwargs = {
-        "app_id": settings.inngest_app_id,
-        "is_production": settings.inngest_is_production,
-    }
+def _event_api_origin() -> str:
+    env_base = os.environ.get("INNGEST_BASE_URL", "").strip()
+    if env_base:
+        return env_base.rstrip("/")
+    if settings.inngest_is_production:
+        return "https://inn.gs"
+    return settings.inngest_api_base.removesuffix("/v1").rstrip("/")
+
+
+def _send_event(name: str, data: dict) -> str:
+    # Direct POST to the event intake endpoint. The locked inngest SDK's
+    # send() fails to parse responses from current dev servers, while a
+    # plain POST to /e/<key> returns the event ids as JSON.
+    event_key = settings.inngest_event_key or "NO_EVENT_KEY_SET"
+    url = f"{_event_api_origin()}/e/{event_key}"
+    headers = {"Content-Type": "application/json"}
     if settings.inngest_event_key:
-        client_kwargs["event_key"] = settings.inngest_event_key
-    return inngest.Inngest(**client_kwargs)
+        headers["Authorization"] = f"Bearer {settings.inngest_event_key}"
+    request = urllib.request.Request(
+        url,
+        data=json.dumps([{"name": name, "data": data}]).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError(
+            f"Could not send event to Inngest (HTTP {exc.code})."
+        ) from exc
+    ids = payload.get("ids") if isinstance(payload, dict) else None
+    if not ids:
+        raise RuntimeError("Inngest did not return an event id.")
+    return str(ids[0])
 
 
 def _is_pdf_bytes(file_bytes: bytes) -> bool:
     return file_bytes.startswith(b"%PDF-")
 
 
-def save_uploaded_pdf(file) -> Path:
+def save_uploaded_pdf(file) -> tuple[Path, str]:
     safe_name = sanitize_upload_filename(file.name)
     file_bytes = bytes(file.getbuffer())
 
@@ -50,58 +80,20 @@ def save_uploaded_pdf(file) -> Path:
     if not _is_pdf_bytes(file_bytes):
         raise ValueError("Uploaded file is not a valid PDF.")
 
-    unique_name = f"{uuid.uuid4().hex}_{safe_name}"
+    # Keep uuid + filename within the event model's 255-char pdf_path limit.
+    ext = safe_name[-4:]
+    stem = safe_name[:-4][:218]
+    unique_name = f"{uuid.uuid4().hex}_{stem}{ext}"
     file_path = safe_upload_path(unique_name)
     file_path.write_bytes(file_bytes)
-    return file_path
+    return file_path, safe_name
 
 
-async def send_rag_ingest_event(pdf_path: Path) -> None:
-    client = get_inngest_client()
-    await client.send(
-        inngest.Event(
-            name="rag/ingest_pdf",
-            data={
-                "pdf_path": pdf_path.name,
-                "source_id": sanitize_upload_filename(pdf_path.name),
-            },
-        )
+def send_rag_ingest_event(pdf_path: Path, source_name: str) -> str:
+    return _send_event(
+        "rag/ingest_pdf",
+        {"pdf_path": pdf_path.name, "source_id": source_name},
     )
-
-
-st.title("Upload a PDF to Ingest")
-uploaded = st.file_uploader("Choose a PDF", type=["pdf"], accept_multiple_files=False)
-
-if uploaded is not None:
-    try:
-        with st.spinner("Uploading and triggering ingestion..."):
-            path = save_uploaded_pdf(uploaded)
-            asyncio.run(send_rag_ingest_event(path))
-        st.success(
-            f"Triggered ingestion for: {sanitize_upload_filename(uploaded.name)}"
-        )
-        st.caption("You can upload another PDF if you like.")
-    except Exception as exc:
-        st.error(str(exc))
-
-st.divider()
-st.title("Ask a question about your PDFs")
-
-
-async def send_rag_query_event(question: str, top_k: int) -> str:
-    payload = QueryPDFEventData(
-        question=question[: settings.max_question_chars],
-        top_k=min(top_k, settings.max_top_k),
-    )
-
-    client = get_inngest_client()
-    result = await client.send(
-        inngest.Event(
-            name="rag/query_pdf_ai",
-            data=payload.model_dump(),
-        )
-    )
-    return str(result[0])
 
 
 def _inngest_api_base() -> str:
@@ -110,9 +102,8 @@ def _inngest_api_base() -> str:
 
 def fetch_runs(event_id: str) -> list[dict]:
     url = f"{_inngest_api_base()}/events/{event_id}/runs"
-    response = requests.get(url, timeout=REQUEST_TIMEOUT_SECONDS)
-    response.raise_for_status()
-    data = response.json()
+    with urllib.request.urlopen(url, timeout=REQUEST_TIMEOUT_SECONDS) as response:
+        data = json.loads(response.read().decode("utf-8"))
     runs = data.get("data", [])
     return runs if isinstance(runs, list) else []
 
@@ -138,7 +129,7 @@ def wait_for_run_output(
                 output = run.get("output")
                 return output if isinstance(output, dict) else {}
 
-            if status in ("Failed", "Cancelled"):
+            if status in ("Failed", "Cancelled", "Skipped", "Overflowed"):
                 raise RuntimeError(f"Function run {status}")
 
         if time.time() - start > timeout_s:
@@ -147,6 +138,58 @@ def wait_for_run_output(
             )
 
         time.sleep(poll_interval_s)
+
+
+st.title("Upload a PDF to Ingest")
+uploaded = st.file_uploader("Choose a PDF", type=["pdf"], accept_multiple_files=False)
+
+if uploaded is not None:
+    # Streamlit re-runs this script on every interaction; only ingest once
+    # per uploaded file in this session.
+    upload_key = str(
+        getattr(uploaded, "file_id", f"{uploaded.name}:{uploaded.size}")
+    )
+    if "processed_uploads" not in st.session_state:
+        st.session_state["processed_uploads"] = set()
+    processed_uploads = st.session_state["processed_uploads"]
+    if upload_key in processed_uploads:
+        st.caption("This file was already ingested in this session.")
+    else:
+        path = None
+        source_name = ""
+        try:
+            with st.spinner("Uploading and triggering ingestion..."):
+                path, source_name = save_uploaded_pdf(uploaded)
+                try:
+                    event_id = send_rag_ingest_event(path, source_name)
+                except Exception:
+                    # Event never dispatched: do not orphan the saved file.
+                    path.unlink(missing_ok=True)
+                    raise
+                wait_for_run_output(
+                    event_id, timeout_s=INGEST_RUN_TIMEOUT_SECONDS
+                )
+            processed_uploads.add(upload_key)
+            st.success(f"Ingested: {source_name}")
+            st.caption("You can upload another PDF if you like.")
+        except Exception as exc:
+            logger.exception("Ingestion failed")
+            st.error(
+                str(exc)
+                if isinstance(exc, ValueError)
+                else "Ingestion failed. See the terminal log for details."
+            )
+
+st.divider()
+st.title("Ask a question about your PDFs")
+
+
+def send_rag_query_event(question: str, top_k: int) -> str:
+    payload = QueryPDFEventData(
+        question=question[: settings.max_question_chars],
+        top_k=min(top_k, settings.max_top_k),
+    )
+    return _send_event("rag/query_pdf_ai", payload.model_dump())
 
 
 with st.form("rag_query_form"):
@@ -168,9 +211,7 @@ with st.form("rag_query_form"):
         try:
             payload = QueryPDFEventData(question=question, top_k=int(top_k))
             with st.spinner("Sending event and generating answer..."):
-                event_id = asyncio.run(
-                    send_rag_query_event(payload.question, payload.top_k)
-                )
+                event_id = send_rag_query_event(payload.question, payload.top_k)
                 output = wait_for_run_output(event_id)
                 answer = str(output.get("answer", "")).strip()
                 sources = output.get("sources", [])
@@ -182,4 +223,9 @@ with st.form("rag_query_form"):
                 for source in sources:
                     st.write(f"- {source}")
         except Exception as exc:
-            st.error(str(exc))
+            logger.exception("Query failed")
+            st.error(
+                str(exc)
+                if isinstance(exc, ValueError)
+                else "Query failed. See the terminal log for details."
+            )

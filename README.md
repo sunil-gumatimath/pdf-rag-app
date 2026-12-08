@@ -8,7 +8,7 @@ This project lets you:
 
 - upload PDF files from a Streamlit interface
 - trigger ingestion through Inngest
-- extract and chunk PDF content with LlamaIndex
+- extract PDF text with pypdf and chunk it with LlamaIndex's SentenceSplitter
 - generate embeddings with Google Gemini
 - store vectors in Qdrant
 - ask questions against the uploaded documents
@@ -28,7 +28,7 @@ Inngest event
 FastAPI + Inngest handler
    |
    v
-PDFReader + SentenceSplitter
+pypdf + SentenceSplitter
    |
    v
 Google Gemini embeddings
@@ -49,7 +49,9 @@ pdf-rag-application/
 ├── vector_db.py
 ├── custom_types.py
 ├── config.py
+├── rate_limit.py
 ├── streamlit_app.py
+├── tests/
 ├── pyproject.toml
 ├── uv.lock
 ├── .env.example
@@ -66,7 +68,8 @@ pdf-rag-application/
 - Streamlit
 - Google Gemini
 - Qdrant
-- LlamaIndex
+- LlamaIndex (text splitting)
+- pypdf (PDF text extraction)
 - Pydantic
 - python-dotenv
 - uv
@@ -81,7 +84,9 @@ This project includes several security-focused protections:
 - upload path restriction to a project-controlled directory
 - PDF header and file-size checks
 - query length and retrieval-count limits
-- localhost-only validation for the local Inngest API base
+- localhost-only validation for the Inngest API base in dev mode (cloud URLs allowed in production)
+- published Docker ports bound to 127.0.0.1 in Compose and in the manual commands below
+- strict boolean parsing: an invalid INNGEST_IS_PRODUCTION value fails startup instead of silently disabling production mode
 - request throttling with a persistent local SQLite-backed counter
 - optional Qdrant API key support
 - reduced prompt-injection risk through context limiting and stricter model instructions
@@ -131,7 +136,7 @@ Then update it with your local values.
 
 ```/dev/null/example.env#L1-11
 GOOGLE_API_KEY=your_google_ai_api_key_here
-LLM_MODEL=gemini-3.1-pro-preview
+LLM_MODEL=gemini-3-flash-preview
 EMBED_MODEL=gemini-embedding-001
 QDRANT_URL=http://127.0.0.1:6333
 QDRANT_COLLECTION=docs
@@ -150,15 +155,15 @@ UPLOADS_DIR=uploads
 ```/dev/null/qdrant-powershell.ps1#L1-7
 docker run -d `
   --name qdrant `
-  -p 6333:6333 `
+  -p 127.0.0.1:6333:6333 `
   -v "${PWD}/qdrant_storage:/qdrant/storage" `
-  qdrant/qdrant
+  qdrant/qdrant:v1.20.3
 ```
 
 #### CMD
 
 ```/dev/null/qdrant-cmd.bat#L1-1
-docker run -d --name qdrant -p 6333:6333 -v "%cd%/qdrant_storage:/qdrant/storage" qdrant/qdrant
+docker run -d --name qdrant -p 127.0.0.1:6333:6333 -v "%cd%/qdrant_storage:/qdrant/storage" qdrant/qdrant:v1.20.3
 ```
 
 #### Optional: secure Qdrant with an API key
@@ -166,10 +171,10 @@ docker run -d --name qdrant -p 6333:6333 -v "%cd%/qdrant_storage:/qdrant/storage
 ```/dev/null/qdrant-secure.ps1#L1-8
 docker run -d `
   --name qdrant `
-  -p 6333:6333 `
+  -p 127.0.0.1:6333:6333 `
   -e QDRANT__SERVICE__API_KEY=your_qdrant_api_key `
   -v "${PWD}/qdrant_storage:/qdrant/storage" `
-  qdrant/qdrant
+  qdrant/qdrant:v1.20.3
 ```
 
 If you enable a Qdrant API key, also set `QDRANT_API_KEY` in `.env`.
@@ -212,10 +217,13 @@ The Streamlit UI will:
 
 1. save the file into the configured uploads directory
 2. validate the file name, extension, size, and PDF header
-3. trigger an Inngest ingestion event
+3. trigger an Inngest ingestion event and wait for the run to finish (up to 10 minutes for large files)
 4. extract and chunk the document
 5. embed chunks with Gemini
-6. store vectors in Qdrant
+6. store vectors in Qdrant, replacing any previous version stored under the same file name
+7. show success only after ingestion completes; on failure the UI reports the error and the worker keeps the file in uploads/ for a retry
+
+The UI ingests each selected file once per session. To replace a document, upload a changed copy under the same file name in a new session.
 
 ### Ask a Question
 
@@ -260,20 +268,21 @@ The query flow will:
 |---|---|---|
 | `GOOGLE_API_KEY` | Yes | Google AI API key used for embeddings and generation |
 | `INNGEST_APP_ID` | No | Inngest app identifier |
-| `INNGEST_IS_PRODUCTION` | No | Enables production behavior for Inngest |
+| `INNGEST_IS_PRODUCTION` | No | Enables production behavior for Inngest. Must be a recognized boolean (1/0, true/false, yes/no, on/off); invalid values fail startup |
 | `INNGEST_SIGNING_KEY` | Production only | Required when production mode is enabled |
 | `INNGEST_EVENT_KEY` | No | Optional event key for hosted Inngest usage |
-| `INNGEST_API_BASE` | No | Local Inngest API base for Streamlit polling |
+| `INNGEST_API_BASE` | No | Inngest API base polled by Streamlit for run output. Localhost-only in dev mode; Inngest Cloud URLs are allowed when `INNGEST_IS_PRODUCTION=true` |
+| `INNGEST_BASE_URL` | No | Event intake base URL Streamlit posts events to. When unset, the UI derives it from `INNGEST_API_BASE` in dev mode and uses `https://inn.gs` in production |
 | `QDRANT_URL` | No | Qdrant base URL |
 | `QDRANT_API_KEY` | No | API key for secured Qdrant deployments |
 | `QDRANT_COLLECTION` | No | Qdrant collection name |
 | `EMBED_MODEL` | No | Embedding model name |
-| `EMBED_DIM` | No | Embedding vector size |
+| `EMBED_DIM` | No | Embedding vector size, sent to Gemini as `output_dimensionality` (128-3072; Google recommends 768, 1536, or 3072). Must match the Qdrant collection's vector size |
 | `LLM_MODEL` | No | Gemini model used for answer generation |
 | `MAX_PDF_FILE_BYTES` | No | Maximum allowed upload size in bytes |
-| `MAX_QUESTION_CHARS` | No | Maximum question length |
+| `MAX_QUESTION_CHARS` | No | Maximum question length; longer questions are truncated |
 | `MAX_CONTEXT_CHARS` | No | Maximum context length passed to the model |
-| `MAX_TOP_K` | No | Maximum retrieval count |
+| `MAX_TOP_K` | No | Maximum retrieval count; larger requests are clamped to this value |
 | `RATE_LIMIT_PER_MINUTE` | No | Request throttle limit per minute |
 | `RATE_LIMIT_WINDOW_SECONDS` | No | Size of the throttle time window |
 | `RATE_LIMIT_DB_PATH` | No | Path to the persistent throttle SQLite database |
@@ -309,6 +318,18 @@ Before deploying to production:
 - keep `.env` out of version control
 - review upload size and throttle settings for your workload
 - rotate API keys immediately if they are ever exposed
+- Compose and the Dockerfile pin image versions (Qdrant v1.20.3, Inngest v1.53.0, uv 0.9.25). Bump pins deliberately and re-test ingestion and question polling after upgrades
+- point health checks at `GET /health`; it returns 503 when Qdrant is unreachable
+
+## Tests
+
+Run the unit tests from the repo root after `uv sync`:
+
+```bash
+uv run python -m unittest discover -s tests -t . -v
+```
+
+`tests/test_core.py` covers settings validation, event models, filename sanitization, and the rate limiter. `tests/test_services.py` covers embedding configuration, Qdrant delete ordering, PDF text extraction, and context truncation. The service tests use the real `llama_index` and `qdrant_client` packages when they import cleanly, and install minimal stand-ins for those imports when they do not.
 
 ## Troubleshooting
 
@@ -348,6 +369,16 @@ Usually this means one of the following:
 - confirm the uploaded file is a real PDF
 - check the file size against `MAX_PDF_FILE_BYTES`
 - ensure the uploads directory is writable
+- large files can take several minutes to ingest; the UI waits up to 10 minutes and reports failure instead of success if the run fails — check the FastAPI and Inngest logs, then upload again (the failed file is kept in `uploads/` for a retry)
+
+### Embedding dimension mismatch
+
+- `Unexpected embedding dimension` means the model returned a different size than `EMBED_DIM`. Set `EMBED_DIM` to a supported output size (768, 1536, or the 3072 default)
+- `Qdrant collection ... has vector size X, but EMBED_DIM is Y` means the existing collection was created at a different size. Either set `EMBED_DIM` back to X or recreate the collection (clear the Qdrant volume), then re-upload your PDFs
+
+### Invalid boolean environment variable
+
+- `INNGEST_IS_PRODUCTION` must be one of `1`/`0`, `true`/`false`, `yes`/`no`, or `on`/`off`. Any other value fails startup on purpose, so a typo cannot silently disable production protections
 
 ### Throttling behavior
 

@@ -28,9 +28,14 @@ DEFAULT_LLM_MODEL = "gemini-3-flash-preview"
 
 def _get_bool(name: str, default: bool = False) -> bool:
     value = os.getenv(name)
-    if value is None:
+    if value is None or not value.strip():
         return default
-    return value.strip().lower() in {"1", "true", "yes", "on"}
+    normalized = value.strip().lower()
+    if normalized in {"1", "true", "yes", "on"}:
+        return True
+    if normalized in {"0", "false", "no", "off"}:
+        return False
+    raise ValueError(f"Environment variable {name} must be a boolean.")
 
 
 def _get_int(name: str, default: int) -> int:
@@ -88,10 +93,6 @@ class Settings:
     max_top_k: int
     rate_limit_per_minute: int
     rate_limit_window_seconds: int
-
-    @property
-    def is_local_dev(self) -> bool:
-        return not self.inngest_is_production
 
 
 @lru_cache(maxsize=1)
@@ -174,7 +175,8 @@ def validate_settings(settings: Settings) -> None:
         raise ValueError("RATE_LIMIT_WINDOW_SECONDS must be greater than 0.")
 
     _validate_http_url(settings.inngest_api_base, "INNGEST_API_BASE")
-    _validate_localhost_url(settings.inngest_api_base, "INNGEST_API_BASE")
+    if not settings.inngest_is_production:
+        _validate_localhost_url(settings.inngest_api_base, "INNGEST_API_BASE")
     _validate_http_url(settings.qdrant_url, "QDRANT_URL")
 
 
@@ -187,8 +189,9 @@ def _validate_http_url(value: str, env_name: str) -> None:
 def _validate_localhost_url(value: str, env_name: str) -> None:
     parsed = urlparse(value)
     host = (parsed.hostname or "").lower()
-    if host not in {"127.0.0.1", "localhost"}:
-        raise ValueError(f"{env_name} must target localhost or 127.0.0.1.")
+    # "inngest" is the service name used by docker-compose.
+    if host not in {"127.0.0.1", "localhost", "inngest"}:
+        raise ValueError(f"{env_name} must target localhost, 127.0.0.1 or inngest.")
 
 
 def _resolve_project_path(value: str, env_name: str) -> Path:
