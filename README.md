@@ -85,6 +85,7 @@ This project includes several security-focused protections:
 - PDF header and file-size checks
 - query length and retrieval-count limits
 - localhost-only validation for the Inngest API base in dev mode (cloud URLs allowed in production)
+- `/documents` list/delete restricted to localhost/Docker-bridge callers in every mode (the webhook alone relies on Inngest signature verification in production)
 - published Docker ports bound to 127.0.0.1 in Compose and in the manual commands below
 - strict boolean parsing: an invalid INNGEST_IS_PRODUCTION value fails startup instead of silently disabling production mode
 - request throttling with a persistent local SQLite-backed counter, per caller IP on `/api/inngest` and `/documents` (behind a proxy, all clients share the proxy's bucket; the in-process lock means the limit is per API process)
@@ -223,7 +224,7 @@ The Streamlit UI will:
 6. store vectors in Qdrant, replacing any previous version stored under the same file name
 7. show success only after ingestion completes; on failure the UI reports the error and the worker keeps the file in uploads/ for a retry
 
-The UI ingests each selected file once per session. To replace a document, upload a changed copy under the same file name in a new session.
+The UI ingests each selected file once per session. If ingestion fails, use the Retry ingestion button instead of re-selecting the file — failed uploads are not resent automatically on page interactions. To replace a document, upload a changed copy under the same file name.
 
 ### Ask a Question
 
@@ -238,7 +239,7 @@ The query flow will:
 
 ## Documents
 
-The API lists ingested documents at `GET /documents` (source file name and chunk count per document) and deletes one with `DELETE /documents/{source}`, which removes its chunks from Qdrant. The Streamlit UI shows the same list under "Your documents" with a Delete button per file.
+The API lists ingested documents at `GET /documents` (source file name and chunk count per document) and deletes one with `DELETE /documents/{source}`, which removes its chunks from Qdrant. The Streamlit UI shows the same list under "Your documents" with a Delete button per file. Both endpoints only accept localhost/Docker-bridge callers, in every mode, so keep the API bound to loopback (as Compose does) or behind equivalent protections.
 
 ## Event Models
 
@@ -291,7 +292,7 @@ The API lists ingested documents at `GET /documents` (source file name and chunk
 | `RATE_LIMIT_PER_MINUTE` | No | Request throttle limit per minute |
 | `RATE_LIMIT_WINDOW_SECONDS` | No | Size of the throttle time window |
 | `RATE_LIMIT_DB_PATH` | No | Path to the persistent throttle SQLite database |
-| `UPLOADS_DIR` | No | Directory used for uploaded PDFs |
+| `UPLOADS_DIR` | No | Directory used for uploaded PDFs. In Compose, both services force `/app/uploads` so the UI and API share the uploads volume |
 
 ## Ignored Files and Local-Only Data
 
@@ -334,7 +335,7 @@ Run the unit tests from the repo root after `uv sync`:
 uv run python -m unittest discover -s tests -t . -v
 ```
 
-`tests/test_core.py` covers settings validation, event models, filename sanitization, and the rate limiter. `tests/test_services.py` covers embedding configuration, Qdrant delete ordering, PDF text extraction, and context truncation. The service tests use the real `llama_index` and `qdrant_client` packages when they import cleanly, and install minimal stand-ins for those imports when they do not.
+`tests/test_core.py` covers settings validation, event models, filename sanitization, and the rate limiter. `tests/test_services.py` covers embedding configuration, Qdrant replacement ordering and concurrency, payload indexing, search threshold and page labels, document listing, the `/documents` auth middleware, Streamlit upload validation and run-status handling, PDF text extraction (including junk-prefixed files), and context truncation. The service tests use the real `llama_index` and `qdrant_client` packages when they import cleanly, and install minimal stand-ins for those imports when they do not.
 
 ## Troubleshooting
 
@@ -367,14 +368,16 @@ Usually this means one of the following:
 
 - ensure the FastAPI app is running on port `8000`
 - ensure the Inngest dev server is running
-- ensure `INNGEST_API_BASE` points to `http://127.0.0.1:8288/v1`
+- ensure `INNGEST_API_BASE` points to `http://127.0.0.1:8288/v1` for local development
+- in production, run polling authenticates with `INNGEST_SIGNING_KEY` as a Bearer token; use a reachable base such as `https://api.inngest.com/v1` for Inngest Cloud (inside Compose the UI uses `http://inngest:8288/v1`)
 
 ### Upload issues
 
 - confirm the uploaded file is a real PDF
 - check the file size against `MAX_PDF_FILE_BYTES`
 - ensure the uploads directory is writable
-- large files can take several minutes to ingest; the UI waits up to 10 minutes and reports failure instead of success if the run fails — check the FastAPI and Inngest logs, then upload again (the failed file is kept in `uploads/` for a retry)
+- large files can take several minutes to ingest; the UI waits up to 10 minutes and reports failure instead of success if the run fails — check the FastAPI and Inngest logs, then use the Retry ingestion button in the UI (failed uploads are not resent automatically on page interactions)
+- on a definite intake rejection (HTTP 4xx) the saved copy is cleaned up; on timeouts or ambiguous errors it is kept in `uploads/`, because the event may already have been accepted
 
 ### Embedding dimension mismatch
 
