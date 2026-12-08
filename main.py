@@ -15,7 +15,6 @@ from config import ensure_runtime_ready, safe_upload_path
 from custom_types import (
     IngestPDFEventData,
     QueryPDFEventData,
-    RAGChunkAndSrc,
     RAGQueryResult,
     RAGSearchResult,
     RAGUpsertResult,
@@ -102,11 +101,16 @@ async def protect_inngest_webhook(request: Request, call_next):
     client_host = request.client.host if request.client else None
 
     if path.startswith("/api/inngest") or path.startswith("/documents"):
-        if not settings.inngest_is_production and not _is_localhost_client(client_host):
+        # Webhooks rely on Inngest signature verification in production, but
+        # /documents has no other auth: keep it localhost-only in every mode.
+        is_documents = path.startswith("/documents")
+        if (
+            is_documents or not settings.inngest_is_production
+        ) and not _is_localhost_client(client_host):
             return JSONResponse(
                 status_code=403,
                 content={
-                    "detail": "Webhook access is restricted to localhost in development."
+                    "detail": "This endpoint is restricted to localhost access."
                 },
             )
 
@@ -128,17 +132,14 @@ async def rag_ingest_pdf(ctx: inngest.Context):
     event_data = IngestPDFEventData.model_validate(ctx.event.data)
     upload_path = safe_upload_path(event_data.pdf_path)
 
-    async def _load() -> RAGChunkAndSrc:
+    async def _ingest() -> RAGUpsertResult:
+        # Load, embed, and replace in one step: passing every chunk through
+        # step state does not scale to large PDFs. The upload file is kept
+        # until this step succeeds, so a retry simply re-reads it.
         chunk_tuples = await asyncio.to_thread(load_and_chunk_pdf, upload_path)
-        return RAGChunkAndSrc(
-            chunks=[text for text, _page in chunk_tuples],
-            pages=[page for _text, page in chunk_tuples],
-            source_id=event_data.source_id or upload_path.name,
-        )
-
-    async def _upsert(chunks_and_src: RAGChunkAndSrc) -> RAGUpsertResult:
-        chunks = chunks_and_src.chunks
-        source_id = chunks_and_src.source_id or "unknown-source"
+        chunks = [text for text, _page in chunk_tuples]
+        pages = [page for _text, page in chunk_tuples]
+        source_id = event_data.source_id or upload_path.name
 
         vecs = await asyncio.to_thread(embed_texts, chunks)
         if len(vecs) != len(chunks):
@@ -150,13 +151,10 @@ async def rag_ingest_pdf(ctx: inngest.Context):
             str(uuid.uuid5(uuid.NAMESPACE_URL, f"{source_id}:{i}"))
             for i in range(len(chunks))
         ]
-        pages = chunks_and_src.pages
         payloads = []
         for i, chunk in enumerate(chunks):
-            payload = {"source": source_id, "text": chunk}
-            if i < len(pages):
-                payload["page"] = pages[i]
-            payloads.append(payload)
+            payloads.append({"source": source_id, "text": chunk, "page": pages[i]})
+
         def _replace_points():
             store = QdrantStorage()
             store.replace_by_source(source_id, ids, vecs, payloads)
@@ -164,15 +162,9 @@ async def rag_ingest_pdf(ctx: inngest.Context):
         await asyncio.to_thread(_replace_points)
         return RAGUpsertResult(ingested=len(chunks))
 
-    chunks_and_src = await ctx.step.run(
-        "load-and-chunk",
-        _load,
-        output_type=RAGChunkAndSrc,
-    )
-
     ingested = await ctx.step.run(
-        "embed-and-upsert",
-        lambda: _upsert(chunks_and_src),
+        "load-embed-upsert",
+        _ingest,
         output_type=RAGUpsertResult,
     )
 

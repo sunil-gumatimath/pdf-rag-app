@@ -50,9 +50,11 @@ def _validate_pdf_path(path: str | Path) -> Path:
         )
 
     with pdf_path.open("rb") as handle:
-        header = handle.read(len(_PDF_MAGIC))
+        # Positions are where %PDF- starts; tolerate a junk prefix the way
+        # PDF readers do (search the first 1024 bytes, not just offset 0).
+        header = handle.read(1024)
 
-    if header != _PDF_MAGIC:
+    if _PDF_MAGIC not in header:
         raise ValueError("Uploaded file is not a valid PDF.")
 
     return pdf_path

@@ -10,6 +10,7 @@ from qdrant_client.models import (
     FilterSelector,
     MatchValue,
     PayloadSchemaType,
+    PointIdsList,
     PointStruct,
     VectorParams,
 )
@@ -35,7 +36,7 @@ class QdrantStorage:
         settings = get_settings()
         self.collection = settings.qdrant_collection
         self.dim = settings.embedding_dim
-        self.score_threshold = getattr(settings, "search_score_threshold", 0.0)
+        self.score_threshold = settings.search_score_threshold
         self.client = QdrantClient(
             url=settings.qdrant_url,
             api_key=settings.qdrant_api_key,
@@ -108,6 +109,30 @@ class QdrantStorage:
             ),
         )
 
+    def _source_point_ids(self, source_id: str) -> list[str]:
+        ids: list[str] = []
+        offset = None
+        while True:
+            points, next_offset = self.client.scroll(
+                collection_name=self.collection,
+                scroll_filter=Filter(
+                    must=[
+                        FieldCondition(
+                            key="source",
+                            match=MatchValue(value=source_id),
+                        )
+                    ]
+                ),
+                limit=256,
+                offset=offset,
+                with_payload=False,
+            )
+            ids.extend(str(point.id) for point in points)
+            if next_offset is None:
+                break
+            offset = next_offset
+        return ids
+
     def replace_by_source(
         self,
         source_id: str,
@@ -115,12 +140,20 @@ class QdrantStorage:
         vectors: list[list[float]],
         payloads: list[dict],
     ) -> None:
-        # Delete and upsert as one serialized unit per source, so concurrent
-        # replacements of the same source cannot interleave into a mix of
-        # two document versions.
+        # Upsert first, then delete stale points: a failed upsert leaves the
+        # old version intact. The whole pair is serialized per source, so
+        # concurrent replacements cannot interleave into a mix of versions.
         with self._source_lock(source_id):
-            self._delete_by_source_locked(source_id)
             self.upsert(ids, vectors, payloads)
+            new_ids = set(ids)
+            stale_ids = [
+                pid for pid in self._source_point_ids(source_id) if pid not in new_ids
+            ]
+            if stale_ids:
+                self.client.delete(
+                    collection_name=self.collection,
+                    points_selector=PointIdsList(points=stale_ids),
+                )
 
     def upsert(
         self,
@@ -143,9 +176,9 @@ class QdrantStorage:
             raise ValueError("top_k must be greater than 0.")
 
         if not self.client.collection_exists(self.collection):
-            return {"contexts": [], "sources": [], "sources_by_context": []}
+            return {"contexts": [], "sources_by_context": []}
 
-        threshold = getattr(self, "score_threshold", 0.0)
+        threshold = self.score_threshold
         results = self.client.query_points(
             collection_name=self.collection,
             query=query_vector,
@@ -156,7 +189,6 @@ class QdrantStorage:
 
         contexts: list[str] = []
         sources_by_context: list[str] = []
-        sources: set[str] = set()
 
         for point in results.points:
             payload = getattr(point, "payload", None) or {}
@@ -172,12 +204,8 @@ class QdrantStorage:
                 contexts.append(text.strip())
                 sources_by_context.append(label)
 
-            if label:
-                sources.add(label)
-
         return {
             "contexts": contexts,
-            "sources": sorted(sources),
             "sources_by_context": sources_by_context,
         }
 
@@ -192,7 +220,7 @@ class QdrantStorage:
                 collection_name=self.collection,
                 limit=256,
                 offset=offset,
-                with_payload=True,
+                with_payload=["source"],
             )
             for point in points:
                 payload = getattr(point, "payload", None) or {}

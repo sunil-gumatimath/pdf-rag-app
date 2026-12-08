@@ -33,11 +33,6 @@ class _StubSplitter:
         return [text[i : i + self.chunk_size] for i in range(0, len(text), self.chunk_size)]
 
 
-class _StubPDFReader:
-    def load_data(self, file=None):
-        raise AssertionError("stub PDFReader used; expected pypdf path")
-
-
 class _StubModel:
     def __init__(self, **kwargs):
         self.__dict__.update(kwargs)
@@ -57,13 +52,12 @@ def _install_stubs():
     _stub("llama_index")
     _stub("llama_index.core")
     _stub("llama_index.core.node_parser", SentenceSplitter=_StubSplitter)
-    _stub("llama_index.readers")
-    _stub("llama_index.readers.file", PDFReader=_StubPDFReader)
     _stub("qdrant_client", QdrantClient=object)
     _stub(
         "qdrant_client.models",
         Distance=_StubDistance,
-        PayloadSchemaType=SimpleNamespace(KEYWORD="keyword"), 
+        PayloadSchemaType=SimpleNamespace(KEYWORD="keyword"),
+        PointIdsList=_StubModel,
         FieldCondition=_StubModel,
         Filter=_StubModel,
         FilterSelector=_StubModel,
@@ -82,7 +76,6 @@ except ImportError:
     import vector_db
 
 import config
-from custom_types import RAGChunkAndSrc
 from vector_db import QdrantStorage
 
 
@@ -99,6 +92,8 @@ class FakeQdrantClient:
         self.query_kwargs = {}
         self.ops = []
         self.block_first_upsert = False
+        self.fail_upsert = False
+        self.deleted_selector = None
         self._upsert_blocked_once = False
         self.upsert_entered = threading.Event()
         self.release_upserts = threading.Event()
@@ -125,10 +120,13 @@ class FakeQdrantClient:
 
     def delete(self, collection_name=None, points_selector=None, **kw):
         self.deleted = True
+        self.deleted_selector = points_selector
         self.ops.append("delete")
 
     def upsert(self, collection_name=None, points=None, **kw):
         self.ops.append("upsert-start")
+        if self.fail_upsert:
+            raise RuntimeError("upsert boom")
         if self.block_first_upsert and not self._upsert_blocked_once:
             self._upsert_blocked_once = True
             self.upsert_entered.set()
@@ -196,15 +194,15 @@ class ReplaceBySourceTests(unittest.TestCase):
         self.assertTrue(client.upsert_entered.wait(timeout=5))
         second.start()
         time.sleep(0.3)
-        # Second replacement must be waiting: no second delete yet.
-        self.assertEqual(client.ops, ["delete", "upsert-start"])
+        # Second replacement must be waiting: still inside the first upsert.
+        self.assertEqual(client.ops, ["upsert-start"])
         client.release_upserts.set()
         first.join(timeout=5)
         second.join(timeout=5)
         self.assertEqual(errors, [])
         self.assertEqual(
             client.ops,
-            ["delete", "upsert-start", "upsert-end", "delete", "upsert-start", "upsert-end"],
+            ["upsert-start", "upsert-end", "upsert-start", "upsert-end"],
         )
 
     def test_different_sources_run_in_parallel(self):
@@ -229,6 +227,41 @@ class ReplaceBySourceTests(unittest.TestCase):
         client.release_upserts.set()
         first.join(timeout=5)
         self.assertEqual(errors, [])
+
+
+class ReplaceOrderTests(unittest.TestCase):
+    def test_failed_upsert_leaves_old_version_intact(self):
+        client = FakeQdrantClient(
+            exists=True, size=3072, payload_schema={"source": object()}
+        )
+        client.fail_upsert = True
+        storage = make_storage(client, dim=3072)
+        with self.assertRaises(RuntimeError):
+            storage.replace_by_source(
+                "doc.pdf", ["new1"], [[0.1]], [{"source": "doc.pdf", "text": "new"}]
+            )
+        self.assertFalse(client.deleted)
+
+    def test_stale_points_deleted_after_successful_upsert(self):
+        scroll_points = [
+            SimpleNamespace(id="old1", payload={"source": "doc.pdf"}),
+            SimpleNamespace(id="old2", payload={"source": "doc.pdf"}),
+            SimpleNamespace(id="new1", payload={"source": "doc.pdf"}),
+        ]
+        client = FakeQdrantClient(
+            exists=True,
+            size=3072,
+            payload_schema={"source": object()},
+            scroll_points=scroll_points,
+        )
+        storage = make_storage(client, dim=3072)
+        storage.replace_by_source(
+            "doc.pdf", ["new1"], [[0.1]], [{"source": "doc.pdf", "text": "new"}]
+        )
+        self.assertTrue(client.deleted)
+        self.assertEqual(
+            [str(p) for p in client.deleted_selector.points], ["old1", "old2"]
+        )
 
 
 class FakeEmbedClient:
@@ -300,6 +333,22 @@ class LoadAndChunkPdfTests(unittest.TestCase):
                 config.get_settings.cache_clear()
         self.assertTrue(any("Hello RAG" in text for text, _page in chunks))
         self.assertTrue(all(page == 1 for _text, page in chunks))
+
+    def test_junk_prefixed_pdf_accepted(self):
+        with patch.dict(os.environ, {"GOOGLE_API_KEY": "test-key"}):
+            config.get_settings.cache_clear()
+            try:
+                settings = config.get_settings()
+                settings.uploads_dir.mkdir(parents=True, exist_ok=True)
+                pdf_path = settings.uploads_dir / "_unittest_junk.pdf"
+                pdf_path.write_bytes(b"JUNKJUNK" + _minimal_pdf())
+                try:
+                    chunks = data_loader.load_and_chunk_pdf(pdf_path)
+                finally:
+                    pdf_path.unlink(missing_ok=True)
+            finally:
+                config.get_settings.cache_clear()
+        self.assertTrue(any("Hello RAG" in text for text, _page in chunks))
 
 
 class TruncateTests(unittest.TestCase):
@@ -386,14 +435,101 @@ class ListSourcesTests(unittest.TestCase):
         self.assertEqual(storage.list_sources(), [])
 
 
-class ChunkModelTests(unittest.TestCase):
-    def test_pages_align_with_chunks(self):
-        model = RAGChunkAndSrc(chunks=["a", "b"], pages=[1, 2], source_id="x.pdf")
-        self.assertEqual(model.pages, [1, 2])
+class FakeDocumentsStorage:
+    deleted = []
 
-    def test_mismatched_pages_rejected(self):
-        with self.assertRaises(Exception):
-            RAGChunkAndSrc(chunks=["a", "b"], pages=[1], source_id="x.pdf")
+    def list_sources(self):
+        return []
+
+    def delete_by_source(self, source):
+        FakeDocumentsStorage.deleted.append(source)
+
+
+class DocumentsEndpointTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        with patch.dict(os.environ, {"GOOGLE_API_KEY": "test-key"}):
+            config.get_settings.cache_clear()
+            import main as main_mod
+
+            cls.main = main_mod
+
+    def setUp(self):
+        FakeDocumentsStorage.deleted = []
+
+    def _request(self, method, path, production, localhost):
+        import dataclasses
+
+        from fastapi.testclient import TestClient
+
+        main = self.main
+        fake_settings = dataclasses.replace(
+            main.settings, inngest_is_production=production
+        )
+        with patch.object(main, "settings", fake_settings), patch.object(
+            main, "_is_localhost_client", return_value=localhost
+        ), patch.object(main, "QdrantStorage", FakeDocumentsStorage):
+            client = TestClient(main.app, base_url="http://127.0.0.1")
+            return client.request(method, path)
+
+    def test_documents_blocked_for_non_localhost_in_production(self):
+        response = self._request("GET", "/documents", production=True, localhost=False)
+        self.assertEqual(response.status_code, 403)
+
+    def test_documents_allowed_for_localhost_in_production(self):
+        response = self._request("GET", "/documents", production=True, localhost=True)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {"documents": []})
+
+    def test_delete_blocked_for_non_localhost_in_production(self):
+        response = self._request(
+            "DELETE", "/documents/doc.pdf", production=True, localhost=False
+        )
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(FakeDocumentsStorage.deleted, [])
+
+    def test_delete_allowed_for_localhost_in_production(self):
+        response = self._request(
+            "DELETE", "/documents/doc.pdf", production=True, localhost=True
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(FakeDocumentsStorage.deleted, ["doc.pdf"])
+
+
+class StreamlitAppTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        with patch.dict(os.environ, {"GOOGLE_API_KEY": "test-key"}):
+            config.get_settings.cache_clear()
+            import streamlit_app as app_mod
+
+            cls.app = app_mod
+
+    def test_oversized_upload_rejected(self):
+        limit = self.app.settings.max_pdf_file_bytes
+        fake = SimpleNamespace(
+            name="big.pdf", getbuffer=lambda: b"%PDF-" + b"x" * limit
+        )
+        with self.assertRaises(ValueError):
+            self.app.save_uploaded_pdf(fake)
+
+    def test_non_pdf_rejected(self):
+        fake = SimpleNamespace(name="x.pdf", getbuffer=lambda: b"not a pdf")
+        with self.assertRaises(ValueError):
+            self.app.save_uploaded_pdf(fake)
+
+    def test_junk_prefixed_header_accepted(self):
+        self.assertTrue(self.app._is_pdf_bytes(b"junkjunk%PDF-1.4"))
+        self.assertFalse(self.app._is_pdf_bytes(b"not a pdf"))
+
+    def test_failed_run_raises(self):
+        with patch.object(
+            self.app, "fetch_runs", return_value=[{"status": "Failed"}]
+        ):
+            with self.assertRaises(RuntimeError):
+                self.app.wait_for_run_output(
+                    "evt", timeout_s=5, poll_interval_s=0.01
+                )
 
 
 if __name__ == "__main__":

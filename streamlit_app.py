@@ -62,7 +62,7 @@ def _send_event(name: str, data: dict) -> str:
 
 
 def _is_pdf_bytes(file_bytes: bytes) -> bool:
-    return file_bytes.startswith(b"%PDF-")
+    return b"%PDF-" in file_bytes[:1024]
 
 
 def save_uploaded_pdf(file) -> tuple[Path, str]:
@@ -158,8 +158,16 @@ if uploaded is not None:
     )
     if "processed_uploads" not in st.session_state:
         st.session_state["processed_uploads"] = set()
+    if "failed_uploads" not in st.session_state:
+        st.session_state["failed_uploads"] = set()
     processed_uploads = st.session_state["processed_uploads"]
-    if upload_key in processed_uploads:
+    failed_uploads = st.session_state["failed_uploads"]
+    if upload_key in failed_uploads:
+        st.error("Ingestion of this file failed earlier in this session.")
+        if st.button("Retry ingestion", key=f"retry_{upload_key}"):
+            failed_uploads.discard(upload_key)
+            st.rerun()
+    elif upload_key in processed_uploads:
         st.caption("This file was already ingested in this session.")
     else:
         path = None
@@ -185,6 +193,7 @@ if uploaded is not None:
             st.success(f"Ingested: {source_name}")
             st.caption("You can upload another PDF if you like.")
         except Exception as exc:
+            failed_uploads.add(upload_key)
             logger.exception("Ingestion failed")
             st.error(
                 str(exc)

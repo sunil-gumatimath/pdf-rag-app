@@ -87,7 +87,7 @@ This project includes several security-focused protections:
 - localhost-only validation for the Inngest API base in dev mode (cloud URLs allowed in production)
 - published Docker ports bound to 127.0.0.1 in Compose and in the manual commands below
 - strict boolean parsing: an invalid INNGEST_IS_PRODUCTION value fails startup instead of silently disabling production mode
-- request throttling with a persistent local SQLite-backed counter
+- request throttling with a persistent local SQLite-backed counter, per caller IP on `/api/inngest` and `/documents` (behind a proxy, all clients share the proxy's bucket; the in-process lock means the limit is per API process)
 - optional Qdrant API key support
 - reduced prompt-injection risk through context limiting and stricter model instructions
 
@@ -283,7 +283,7 @@ The API lists ingested documents at `GET /documents` (source file name and chunk
 | `EMBED_MODEL` | No | Embedding model name |
 | `EMBED_DIM` | No | Embedding vector size, sent to Gemini as `output_dimensionality` (128-3072; Google recommends 768, 1536, or 3072). Must match the Qdrant collection's vector size |
 | `LLM_MODEL` | No | Gemini model used for answer generation |
-| `MAX_PDF_FILE_BYTES` | No | Maximum allowed upload size in bytes |
+| `MAX_PDF_FILE_BYTES` | No | Maximum allowed upload size in bytes. A legacy `MAX_PDF_FILE_MB` is also accepted; `MAX_PDF_FILE_BYTES` takes precedence when both are set |
 | `MAX_QUESTION_CHARS` | No | Maximum question length; longer questions are truncated |
 | `MAX_CONTEXT_CHARS` | No | Maximum context length passed to the model |
 | `MAX_TOP_K` | No | Maximum retrieval count; larger requests are clamped to this value |
