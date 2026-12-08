@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 MAX_SOURCE_ID_LENGTH = 255
 MIN_TOP_K = 1
@@ -10,7 +10,14 @@ class RAGChunkAndSrc(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
 
     chunks: list[str] = Field(default_factory=list)
+    pages: list[int] = Field(default_factory=list)
     source_id: str | None = Field(default=None, max_length=MAX_SOURCE_ID_LENGTH)
+
+    @model_validator(mode="after")
+    def _pages_align_with_chunks(self):
+        if self.pages and len(self.pages) != len(self.chunks):
+            raise ValueError("pages must align with chunks.")
+        return self
 
     @field_validator("chunks")
     @classmethod

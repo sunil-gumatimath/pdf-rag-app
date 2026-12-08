@@ -2,6 +2,7 @@ import json
 import logging
 import os
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
@@ -96,6 +97,10 @@ def send_rag_ingest_event(pdf_path: Path, source_name: str) -> str:
     )
 
 
+def _api_base() -> str:
+    return os.environ.get("API_BASE_URL", "http://127.0.0.1:8000").rstrip("/")
+
+
 def _inngest_api_base() -> str:
     return settings.inngest_api_base.rstrip("/")
 
@@ -179,6 +184,35 @@ if uploaded is not None:
                 if isinstance(exc, ValueError)
                 else "Ingestion failed. See the terminal log for details."
             )
+
+st.divider()
+st.subheader("Your documents")
+try:
+    with urllib.request.urlopen(
+        f"{_api_base()}/documents", timeout=REQUEST_TIMEOUT_SECONDS
+    ) as response:
+        documents = json.loads(response.read().decode("utf-8")).get("documents", [])
+except Exception:
+    documents = []
+    st.caption("Document list unavailable (is the API running?)")
+
+if documents:
+    for doc in documents:
+        col1, col2 = st.columns([3, 1])
+        col1.write(f"{doc['source']} - {doc['chunks']} chunks")
+        if col2.button("Delete", key=f"delete_{doc['source']}"):
+            try:
+                quoted = urllib.parse.quote(doc["source"], safe="")
+                request = urllib.request.Request(
+                    f"{_api_base()}/documents/{quoted}", method="DELETE"
+                )
+                with urllib.request.urlopen(request, timeout=30) as del_response:
+                    del_response.read()
+                st.rerun()
+            except Exception:
+                st.error("Delete failed. See the terminal log for details.")
+else:
+    st.caption("No documents ingested yet.")
 
 st.divider()
 st.title("Ask a question about your PDFs")

@@ -101,7 +101,7 @@ async def protect_inngest_webhook(request: Request, call_next):
     path = request.url.path
     client_host = request.client.host if request.client else None
 
-    if path.startswith("/api/inngest"):
+    if path.startswith("/api/inngest") or path.startswith("/documents"):
         if not settings.inngest_is_production and not _is_localhost_client(client_host):
             return JSONResponse(
                 status_code=403,
@@ -129,9 +129,10 @@ async def rag_ingest_pdf(ctx: inngest.Context):
     upload_path = safe_upload_path(event_data.pdf_path)
 
     async def _load() -> RAGChunkAndSrc:
-        chunks = await asyncio.to_thread(load_and_chunk_pdf, upload_path)
+        chunk_tuples = await asyncio.to_thread(load_and_chunk_pdf, upload_path)
         return RAGChunkAndSrc(
-            chunks=chunks,
+            chunks=[text for text, _page in chunk_tuples],
+            pages=[page for _text, page in chunk_tuples],
             source_id=event_data.source_id or upload_path.name,
         )
 
@@ -149,9 +150,13 @@ async def rag_ingest_pdf(ctx: inngest.Context):
             str(uuid.uuid5(uuid.NAMESPACE_URL, f"{source_id}:{i}"))
             for i in range(len(chunks))
         ]
-        payloads = [
-            {"source": source_id, "text": chunks[i]} for i in range(len(chunks))
-        ]
+        pages = chunks_and_src.pages
+        payloads = []
+        for i, chunk in enumerate(chunks):
+            payload = {"source": source_id, "text": chunk}
+            if i < len(pages):
+                payload["page"] = pages[i]
+            payloads.append(payload)
         def _replace_points():
             store = QdrantStorage()
             store.delete_by_source(source_id)
@@ -263,6 +268,20 @@ async def rag_query_pdf_ai(ctx: inngest.Context):
     )
 
     return result.model_dump()
+
+
+@app.get("/documents")
+async def list_documents():
+    store = QdrantStorage()
+    documents = await asyncio.to_thread(store.list_sources)
+    return {"documents": documents}
+
+
+@app.delete("/documents/{source}")
+async def delete_document(source: str):
+    store = QdrantStorage()
+    await asyncio.to_thread(store.delete_by_source, source)
+    return {"deleted": source}
 
 
 @app.get("/health")

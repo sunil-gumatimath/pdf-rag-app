@@ -234,7 +234,11 @@ The query flow will:
 3. embed the user question
 4. search matching chunks in Qdrant
 5. send the retrieved context to Gemini
-6. return an answer with sources
+6. return an answer with sources (file name and page where available)
+
+## Documents
+
+The API lists ingested documents at `GET /documents` (source file name and chunk count per document) and deletes one with `DELETE /documents/{source}`, which removes its chunks from Qdrant. The Streamlit UI shows the same list under "Your documents" with a Delete button per file.
 
 ## Event Models
 
@@ -283,6 +287,7 @@ The query flow will:
 | `MAX_QUESTION_CHARS` | No | Maximum question length; longer questions are truncated |
 | `MAX_CONTEXT_CHARS` | No | Maximum context length passed to the model |
 | `MAX_TOP_K` | No | Maximum retrieval count; larger requests are clamped to this value |
+| `SEARCH_SCORE_THRESHOLD` | No | Minimum cosine similarity for retrieved chunks, from 0 (default, no filtering) to just under 1 |
 | `RATE_LIMIT_PER_MINUTE` | No | Request throttle limit per minute |
 | `RATE_LIMIT_WINDOW_SECONDS` | No | Size of the throttle time window |
 | `RATE_LIMIT_DB_PATH` | No | Path to the persistent throttle SQLite database |

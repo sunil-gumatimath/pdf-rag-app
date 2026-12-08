@@ -32,6 +32,7 @@ def make_settings(base: Path, **overrides) -> Settings:
         "max_question_chars": 1000,
         "max_context_chars": 12000,
         "max_top_k": 20,
+        "search_score_threshold": 0.0, 
         "rate_limit_per_minute": 30,
         "rate_limit_window_seconds": 60,
     }
@@ -119,6 +120,17 @@ class SettingsTests(unittest.TestCase):
             )
             with self.assertRaises(ValueError):
                 validate_settings(settings)
+
+    def test_score_threshold_out_of_range_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for bad in (-0.1, 1.0, 1.5):
+                settings = make_settings(Path(tmp), search_score_threshold=bad)
+                with self.assertRaises(ValueError):
+                    validate_settings(settings)
+
+    def test_score_threshold_in_range_accepted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            validate_settings(make_settings(Path(tmp), search_score_threshold=0.5))
 
 
 if __name__ == "__main__":

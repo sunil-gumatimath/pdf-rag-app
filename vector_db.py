@@ -7,6 +7,7 @@ from qdrant_client.models import (
     Filter,
     FilterSelector,
     MatchValue,
+    PayloadSchemaType,
     PointStruct,
     VectorParams,
 )
@@ -19,13 +20,14 @@ class QdrantStorage:
         settings = get_settings()
         self.collection = settings.qdrant_collection
         self.dim = settings.embedding_dim
+        self.score_threshold = getattr(settings, "search_score_threshold", 0.0)
         self.client = QdrantClient(
             url=settings.qdrant_url,
             api_key=settings.qdrant_api_key,
             timeout=30,
         )
 
-    def _verify_dim(self) -> None:
+    def _verify_dim(self):
         info = self.client.get_collection(self.collection)
         vectors = info.config.params.vectors
         size = getattr(vectors, "size", None)
@@ -34,10 +36,22 @@ class QdrantStorage:
                 f"Qdrant collection '{self.collection}' has vector size {size}, "
                 f"but EMBED_DIM is {self.dim}. Recreate the collection or fix EMBED_DIM."
             )
+        return info
+
+    def _ensure_source_index(self, info) -> None:
+        schema = (getattr(info, "payload_schema", None) or {}) if info else {}
+        if "source" in schema:
+            return
+        self.client.create_payload_index(
+            collection_name=self.collection,
+            field_name="source",
+            field_schema=PayloadSchemaType.KEYWORD,
+        )
 
     def _ensure_collection(self) -> None:
         if self.client.collection_exists(self.collection):
-            self._verify_dim()
+            info = self._verify_dim()
+            self._ensure_source_index(info)
             return
         try:
             self.client.create_collection(
@@ -47,9 +61,11 @@ class QdrantStorage:
         except Exception:
             # Another process may have created it between check and create.
             if self.client.collection_exists(self.collection):
-                self._verify_dim()
+                info = self._verify_dim()
+                self._ensure_source_index(info)
                 return
             raise
+        self._ensure_source_index(None)
 
     def ping(self) -> bool:
         self.client.get_collections()
@@ -96,11 +112,13 @@ class QdrantStorage:
         if not self.client.collection_exists(self.collection):
             return {"contexts": [], "sources": [], "sources_by_context": []}
 
+        threshold = getattr(self, "score_threshold", 0.0)
         results = self.client.query_points(
             collection_name=self.collection,
             query=query_vector,
             with_payload=True,
             limit=top_k,
+            score_threshold=threshold if threshold and threshold > 0 else None,
         )
 
         contexts: list[str] = []
@@ -112,15 +130,45 @@ class QdrantStorage:
             text = payload.get("text", "")
             source = payload.get("source", "")
 
+            label = source.strip() if isinstance(source, str) else ""
+            page = payload.get("page")
+            if label and isinstance(page, int) and not isinstance(page, bool) and page > 0:
+                label = f"{label} (p. {page})"
+
             if isinstance(text, str) and text.strip():
                 contexts.append(text.strip())
-                sources_by_context.append(source.strip() if isinstance(source, str) else "")
+                sources_by_context.append(label)
 
-            if isinstance(source, str) and source.strip():
-                sources.add(source.strip())
+            if label:
+                sources.add(label)
 
         return {
             "contexts": contexts,
             "sources": sorted(sources),
             "sources_by_context": sources_by_context,
         }
+
+    def list_sources(self) -> list[dict]:
+        if not self.client.collection_exists(self.collection):
+            return []
+
+        counts: dict[str, int] = {}
+        offset = None
+        while True:
+            points, next_offset = self.client.scroll(
+                collection_name=self.collection,
+                limit=256,
+                offset=offset,
+                with_payload=True,
+            )
+            for point in points:
+                payload = getattr(point, "payload", None) or {}
+                source = payload.get("source")
+                if isinstance(source, str) and source.strip():
+                    key = source.strip()
+                    counts[key] = counts.get(key, 0) + 1
+            if next_offset is None:
+                break
+            offset = next_offset
+
+        return [{"source": s, "chunks": counts[s]} for s in sorted(counts)]

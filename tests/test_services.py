@@ -61,6 +61,7 @@ def _install_stubs():
     _stub(
         "qdrant_client.models",
         Distance=_StubDistance,
+        PayloadSchemaType=SimpleNamespace(KEYWORD="keyword"), 
         FieldCondition=_StubModel,
         Filter=_StubModel,
         FilterSelector=_StubModel,
@@ -79,15 +80,21 @@ except ImportError:
     import vector_db
 
 import config
+from custom_types import RAGChunkAndSrc
 from vector_db import QdrantStorage
 
 
 class FakeQdrantClient:
-    def __init__(self, exists, size):
+    def __init__(self, exists, size, payload_schema=None, search_points=None, scroll_points=None):
         self.exists = exists
         self.size = size
         self.deleted = False
         self.created = False
+        self.payload_schema = payload_schema or {}
+        self.search_points = search_points or []
+        self.scroll_points = scroll_points or []
+        self.indexes = []
+        self.query_kwargs = {}
 
     def collection_exists(self, name):
         return self.exists
@@ -95,15 +102,32 @@ class FakeQdrantClient:
     def get_collection(self, name):
         vectors = SimpleNamespace(size=self.size)
         params = SimpleNamespace(vectors=vectors)
-        return SimpleNamespace(config=SimpleNamespace(params=params))
+        return SimpleNamespace(
+            config=SimpleNamespace(params=params), payload_schema=self.payload_schema
+        )
 
     def create_collection(self, collection_name, vectors_config):
         self.created = True
         self.exists = True
         self.size = vectors_config.size
+        self.payload_schema = {}
+
+    def create_payload_index(self, collection_name=None, field_name=None, field_schema=None, **kw):
+        self.indexes.append((collection_name, field_name, field_schema))
+        self.payload_schema[field_name] = object()
 
     def delete(self, collection_name, points_selector):
         self.deleted = True
+
+    def query_points(self, collection_name=None, query=None, limit=None, **kw):
+        self.query_kwargs = {"limit": limit, **kw}
+        return SimpleNamespace(points=self.search_points)
+
+    def scroll(self, collection_name=None, limit=10, offset=None, **kw):
+        start = offset or 0
+        batch = self.scroll_points[start : start + limit]
+        next_offset = start + limit if start + limit < len(self.scroll_points) else None
+        return batch, next_offset
 
 
 def make_storage(client, dim=768):
@@ -197,7 +221,8 @@ class LoadAndChunkPdfTests(unittest.TestCase):
                     pdf_path.unlink(missing_ok=True)
             finally:
                 config.get_settings.cache_clear()
-        self.assertTrue(any("Hello RAG" in chunk for chunk in chunks))
+        self.assertTrue(any("Hello RAG" in text for text, _page in chunks))
+        self.assertTrue(all(page == 1 for _text, page in chunks))
 
 
 class TruncateTests(unittest.TestCase):
@@ -211,6 +236,87 @@ class TruncateTests(unittest.TestCase):
             )
         self.assertEqual(contexts, ["a" * 10, "b" * 5])
         self.assertEqual(sources, ["s1", "s2"])
+
+
+class PayloadIndexTests(unittest.TestCase):
+    def test_creates_source_index_when_missing(self):
+        client = FakeQdrantClient(exists=True, size=3072, payload_schema={})
+        storage = make_storage(client, dim=3072)
+        storage.delete_by_source("doc.pdf")
+        self.assertEqual(len(client.indexes), 1)
+        _name, field_name, field_schema = client.indexes[0]
+        self.assertEqual(field_name, "source")
+        self.assertIn("keyword", str(field_schema).lower())
+
+    def test_skips_index_when_present(self):
+        client = FakeQdrantClient(exists=True, size=3072, payload_schema={"source": object()})
+        storage = make_storage(client, dim=3072)
+        storage.delete_by_source("doc.pdf")
+        self.assertEqual(client.indexes, [])
+
+
+def make_search_storage(client, threshold):
+    storage = QdrantStorage.__new__(QdrantStorage)
+    storage.collection = "docs"
+    storage.dim = 3072
+    storage.client = client
+    storage.score_threshold = threshold
+    return storage
+
+
+class SearchTests(unittest.TestCase):
+    def test_score_threshold_passed_when_configured(self):
+        client = FakeQdrantClient(exists=True, size=3072)
+        storage = make_search_storage(client, 0.5)
+        storage.search([0.1] * 3072, 5)
+        self.assertEqual(client.query_kwargs.get("score_threshold"), 0.5)
+
+    def test_no_threshold_by_default(self):
+        client = FakeQdrantClient(exists=True, size=3072)
+        storage = make_search_storage(client, 0.0)
+        storage.search([0.1] * 3072, 5)
+        self.assertIsNone(client.query_kwargs.get("score_threshold"))
+
+    def test_page_label_in_sources(self):
+        points = [
+            SimpleNamespace(payload={"text": "hello", "source": "doc.pdf", "page": 4}),
+            SimpleNamespace(payload={"text": "world", "source": "doc.pdf"}),
+        ]
+        client = FakeQdrantClient(exists=True, size=3072, search_points=points)
+        storage = make_search_storage(client, 0.0)
+        result = storage.search([0.1] * 3072, 5)
+        self.assertEqual(result["sources_by_context"], ["doc.pdf (p. 4)", "doc.pdf"])
+
+
+class ListSourcesTests(unittest.TestCase):
+    def test_counts_chunks_per_source(self):
+        points = [
+            SimpleNamespace(payload={"source": "b.pdf"}),
+            SimpleNamespace(payload={"source": "a.pdf"}),
+            SimpleNamespace(payload={"source": "a.pdf"}),
+            SimpleNamespace(payload={}),
+        ]
+        client = FakeQdrantClient(exists=True, size=3072, scroll_points=points)
+        storage = make_search_storage(client, 0.0)
+        self.assertEqual(
+            storage.list_sources(),
+            [{"source": "a.pdf", "chunks": 2}, {"source": "b.pdf", "chunks": 1}],
+        )
+
+    def test_missing_collection_returns_empty(self):
+        client = FakeQdrantClient(exists=False, size=None)
+        storage = make_search_storage(client, 0.0)
+        self.assertEqual(storage.list_sources(), [])
+
+
+class ChunkModelTests(unittest.TestCase):
+    def test_pages_align_with_chunks(self):
+        model = RAGChunkAndSrc(chunks=["a", "b"], pages=[1, 2], source_id="x.pdf")
+        self.assertEqual(model.pages, [1, 2])
+
+    def test_mismatched_pages_rejected(self):
+        with self.assertRaises(Exception):
+            RAGChunkAndSrc(chunks=["a", "b"], pages=[1], source_id="x.pdf")
 
 
 if __name__ == "__main__":

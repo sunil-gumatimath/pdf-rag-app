@@ -39,6 +39,7 @@ services:
       INNGEST_BASE_URL: http://inngest:8288
       # Streamlit's own run-output polling
       INNGEST_API_BASE: http://inngest:8288/v1
+      API_BASE_URL: http://api:8000
     ports:
       - "127.0.0.1:8501:8501"
     volumes:

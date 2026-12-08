@@ -58,18 +58,20 @@ def _validate_pdf_path(path: str | Path) -> Path:
     return pdf_path
 
 
-def load_and_chunk_pdf(path: str | Path) -> list[str]:
+def load_and_chunk_pdf(path: str | Path) -> list[tuple[str, int]]:
     pdf_path = _validate_pdf_path(path)
     reader = PdfReader(str(pdf_path))
-    texts = [(page.extract_text() or "").strip() for page in reader.pages]
     splitter = _get_splitter()
 
-    chunks: list[str] = []
-    for text in texts:
-        if text:
-            chunks.extend(
-                chunk.strip() for chunk in splitter.split_text(text) if chunk.strip()
-            )
+    chunks: list[tuple[str, int]] = []
+    for page_number, page in enumerate(reader.pages, start=1):
+        text = (page.extract_text() or "").strip()
+        if not text:
+            continue
+        for chunk in splitter.split_text(text):
+            cleaned = chunk.strip()
+            if cleaned:
+                chunks.append((cleaned, page_number))
 
     if not chunks:
         raise ValueError(f"No extractable text was found in PDF: {pdf_path.name}")
