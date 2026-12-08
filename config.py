@@ -28,9 +28,14 @@ DEFAULT_LLM_MODEL = "gemini-3-flash-preview"
 
 def _get_bool(name: str, default: bool = False) -> bool:
     value = os.getenv(name)
-    if value is None:
+    if value is None or not value.strip():
         return default
-    return value.strip().lower() in {"1", "true", "yes", "on"}
+    normalized = value.strip().lower()
+    if normalized in {"1", "true", "yes", "on"}:
+        return True
+    if normalized in {"0", "false", "no", "off"}:
+        return False
+    raise ValueError(f"Environment variable {name} must be a boolean.")
 
 
 def _get_int(name: str, default: int) -> int:
@@ -41,6 +46,16 @@ def _get_int(name: str, default: int) -> int:
         return int(value.strip())
     except ValueError as exc:
         raise ValueError(f"Environment variable {name} must be an integer.") from exc
+
+
+def _get_float(name: str, default: float) -> float:
+    value = os.getenv(name)
+    if value is None or not value.strip():
+        return default
+    try:
+        return float(value.strip())
+    except ValueError as exc:
+        raise ValueError(f"Environment variable {name} must be a number.") from exc
 
 
 def _get_str(name: str, default: str) -> str:
@@ -86,12 +101,9 @@ class Settings:
     max_question_chars: int
     max_context_chars: int
     max_top_k: int
+    search_score_threshold: float
     rate_limit_per_minute: int
     rate_limit_window_seconds: int
-
-    @property
-    def is_local_dev(self) -> bool:
-        return not self.inngest_is_production
 
 
 @lru_cache(maxsize=1)
@@ -120,6 +132,7 @@ def get_settings() -> Settings:
         max_question_chars=_get_int("MAX_QUESTION_CHARS", DEFAULT_MAX_QUESTION_CHARS),
         max_context_chars=_get_int("MAX_CONTEXT_CHARS", DEFAULT_MAX_CONTEXT_CHARS),
         max_top_k=_get_int("MAX_TOP_K", DEFAULT_MAX_TOP_K),
+        search_score_threshold=_get_float("SEARCH_SCORE_THRESHOLD", 0.0), 
         rate_limit_per_minute=_get_int(
             "RATE_LIMIT_PER_MINUTE", DEFAULT_RATE_LIMIT_PER_MINUTE
         ),
@@ -167,6 +180,9 @@ def validate_settings(settings: Settings) -> None:
     if settings.max_top_k <= 0:
         raise ValueError("MAX_TOP_K must be greater than 0.")
 
+    if not 0.0 <= settings.search_score_threshold < 1.0:
+        raise ValueError("SEARCH_SCORE_THRESHOLD must be at least 0 and less than 1.") 
+
     if settings.rate_limit_per_minute <= 0:
         raise ValueError("RATE_LIMIT_PER_MINUTE must be greater than 0.")
 
@@ -174,7 +190,8 @@ def validate_settings(settings: Settings) -> None:
         raise ValueError("RATE_LIMIT_WINDOW_SECONDS must be greater than 0.")
 
     _validate_http_url(settings.inngest_api_base, "INNGEST_API_BASE")
-    _validate_localhost_url(settings.inngest_api_base, "INNGEST_API_BASE")
+    if not settings.inngest_is_production:
+        _validate_localhost_url(settings.inngest_api_base, "INNGEST_API_BASE")
     _validate_http_url(settings.qdrant_url, "QDRANT_URL")
 
 
@@ -187,8 +204,9 @@ def _validate_http_url(value: str, env_name: str) -> None:
 def _validate_localhost_url(value: str, env_name: str) -> None:
     parsed = urlparse(value)
     host = (parsed.hostname or "").lower()
-    if host not in {"127.0.0.1", "localhost"}:
-        raise ValueError(f"{env_name} must target localhost or 127.0.0.1.")
+    # "inngest" is the service name used by docker-compose.
+    if host not in {"127.0.0.1", "localhost", "inngest"}:
+        raise ValueError(f"{env_name} must target localhost, 127.0.0.1 or inngest.")
 
 
 def _resolve_project_path(value: str, env_name: str) -> Path:

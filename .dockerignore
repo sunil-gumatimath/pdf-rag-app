@@ -1,0 +1,10 @@
+.git
+.gitignore
+.venv
+.env
+__pycache__
+*.pyc
+*.sqlite3
+*.db
+uploads
+qdrant_storage

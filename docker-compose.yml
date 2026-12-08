@@ -1,0 +1,57 @@
+name: pdf-rag
+
+services:
+  qdrant:
+    image: qdrant/qdrant:v1.20.3
+    ports:
+      - "127.0.0.1:6333:6333"
+    volumes:
+      - qdrant_storage:/qdrant/storage
+
+  api:
+    build: .
+    env_file: .env
+    environment:
+      QDRANT_URL: http://qdrant:6333
+      INNGEST_BASE_URL: http://inngest:8288
+      # Must match the shared volume below (and the UI service): a custom
+      # UPLOADS_DIR in .env would otherwise give each service a private dir.
+      UPLOADS_DIR: /app/uploads
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - uploads:/app/uploads
+    depends_on:
+      - qdrant
+
+  inngest:
+    image: inngest/inngest:v1.53.0
+    command: ["inngest", "dev", "-u", "http://api:8000/api/inngest", "--no-discovery"]
+    ports:
+      - "127.0.0.1:8288:8288"
+    depends_on:
+      - api
+
+  ui:
+    build: .
+    command: ["streamlit", "run", "streamlit_app.py", "--server.address=0.0.0.0", "--server.port=8501"]
+    env_file: .env
+    environment:
+      QDRANT_URL: http://qdrant:6333
+      # SDK -> dev server (overrides the 127.0.0.1 default baked into the SDK)
+      INNGEST_BASE_URL: http://inngest:8288
+      # Streamlit's own run-output polling
+      INNGEST_API_BASE: http://inngest:8288/v1
+      API_BASE_URL: http://api:8000
+      UPLOADS_DIR: /app/uploads
+    ports:
+      - "127.0.0.1:8501:8501"
+    volumes:
+      - uploads:/app/uploads
+    depends_on:
+      - api
+      - inngest
+
+volumes:
+  qdrant_storage:
+  uploads:
