@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import threading
+
 from qdrant_client import QdrantClient
 from qdrant_client.models import (
     Distance,
@@ -16,6 +18,19 @@ from config import get_settings
 
 
 class QdrantStorage:
+    # Per-source locks serialize delete+upsert replacement pairs (and deletes)
+    # for the same source_id across threads, while different sources still
+    # run in parallel. Reentrant so replace_by_source can call
+    # delete_by_source while holding the lock. Process-wide: this
+    # deployment runs a single uvicorn worker.
+    _source_locks: dict[str, threading.RLock] = {}
+    _source_locks_guard = threading.Lock()
+
+    @classmethod
+    def _source_lock(cls, source_id: str) -> threading.RLock:
+        with cls._source_locks_guard:
+            return cls._source_locks.setdefault(source_id, threading.RLock())
+
     def __init__(self) -> None:
         settings = get_settings()
         self.collection = settings.qdrant_collection
@@ -72,6 +87,10 @@ class QdrantStorage:
         return True
 
     def delete_by_source(self, source_id: str) -> None:
+        with self._source_lock(source_id):
+            self._delete_by_source_locked(source_id)
+
+    def _delete_by_source_locked(self, source_id: str) -> None:
         # Ensure first: a dimension mismatch must fail here, before any
         # existing points are deleted.
         self._ensure_collection()
@@ -88,6 +107,20 @@ class QdrantStorage:
                 )
             ),
         )
+
+    def replace_by_source(
+        self,
+        source_id: str,
+        ids: list[str],
+        vectors: list[list[float]],
+        payloads: list[dict],
+    ) -> None:
+        # Delete and upsert as one serialized unit per source, so concurrent
+        # replacements of the same source cannot interleave into a mix of
+        # two document versions.
+        with self._source_lock(source_id):
+            self._delete_by_source_locked(source_id)
+            self.upsert(ids, vectors, payloads)
 
     def upsert(
         self,

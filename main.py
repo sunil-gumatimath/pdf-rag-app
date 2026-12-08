@@ -159,8 +159,7 @@ async def rag_ingest_pdf(ctx: inngest.Context):
             payloads.append(payload)
         def _replace_points():
             store = QdrantStorage()
-            store.delete_by_source(source_id)
-            store.upsert(ids, vecs, payloads)
+            store.replace_by_source(source_id, ids, vecs, payloads)
 
         await asyncio.to_thread(_replace_points)
         return RAGUpsertResult(ingested=len(chunks))

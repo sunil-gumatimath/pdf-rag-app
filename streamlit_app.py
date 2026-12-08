@@ -32,7 +32,7 @@ def _event_api_origin() -> str:
         return env_base.rstrip("/")
     if settings.inngest_is_production:
         return "https://inn.gs"
-    return settings.inngest_api_base.removesuffix("/v1").rstrip("/")
+    return settings.inngest_api_base.rstrip("/").removesuffix("/v1").rstrip("/")
 
 
 def _send_event(name: str, data: dict) -> str:
@@ -50,13 +50,11 @@ def _send_event(name: str, data: dict) -> str:
         headers=headers,
         method="POST",
     )
-    try:
-        with urllib.request.urlopen(request, timeout=30) as response:
-            payload = json.loads(response.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        raise RuntimeError(
-            f"Could not send event to Inngest (HTTP {exc.code})."
-        ) from exc
+    # HTTPError propagates on purpose: the upload flow distinguishes a
+    # definite rejection (4xx) from ambiguous failures (timeout, 5xx),
+    # where intake may already have accepted the event.
+    with urllib.request.urlopen(request, timeout=30) as response:
+        payload = json.loads(response.read().decode("utf-8"))
     ids = payload.get("ids") if isinstance(payload, dict) else None
     if not ids:
         raise RuntimeError("Inngest did not return an event id.")
@@ -107,7 +105,11 @@ def _inngest_api_base() -> str:
 
 def fetch_runs(event_id: str) -> list[dict]:
     url = f"{_inngest_api_base()}/events/{event_id}/runs"
-    with urllib.request.urlopen(url, timeout=REQUEST_TIMEOUT_SECONDS) as response:
+    headers = {}
+    if settings.inngest_is_production and settings.inngest_signing_key:
+        headers["Authorization"] = f"Bearer {settings.inngest_signing_key}"
+    request = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT_SECONDS) as response:
         data = json.loads(response.read().decode("utf-8"))
     runs = data.get("data", [])
     return runs if isinstance(runs, list) else []
@@ -167,9 +169,14 @@ if uploaded is not None:
                 path, source_name = save_uploaded_pdf(uploaded)
                 try:
                     event_id = send_rag_ingest_event(path, source_name)
-                except Exception:
-                    # Event never dispatched: do not orphan the saved file.
-                    path.unlink(missing_ok=True)
+                except urllib.error.HTTPError as exc:
+                    # A 4xx means intake definitely rejected the event, so the
+                    # worker will never read this file: safe to clean up.
+                    # Anything else (timeout, connection error, 5xx) is
+                    # ambiguous - intake may already have accepted the event,
+                    # so retain the PDF for the worker instead of deleting it.
+                    if 400 <= exc.code < 500:
+                        path.unlink(missing_ok=True)
                     raise
                 wait_for_run_output(
                     event_id, timeout_s=INGEST_RUN_TIMEOUT_SECONDS

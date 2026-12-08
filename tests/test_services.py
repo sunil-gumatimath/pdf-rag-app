@@ -9,6 +9,8 @@ pypdf) still runs. Stand-ins are never used when real imports succeed.
 
 import os
 import sys
+import threading
+import time
 import types
 import unittest
 from types import SimpleNamespace
@@ -95,6 +97,11 @@ class FakeQdrantClient:
         self.scroll_points = scroll_points or []
         self.indexes = []
         self.query_kwargs = {}
+        self.ops = []
+        self.block_first_upsert = False
+        self._upsert_blocked_once = False
+        self.upsert_entered = threading.Event()
+        self.release_upserts = threading.Event()
 
     def collection_exists(self, name):
         return self.exists
@@ -116,8 +123,17 @@ class FakeQdrantClient:
         self.indexes.append((collection_name, field_name, field_schema))
         self.payload_schema[field_name] = object()
 
-    def delete(self, collection_name, points_selector):
+    def delete(self, collection_name=None, points_selector=None, **kw):
         self.deleted = True
+        self.ops.append("delete")
+
+    def upsert(self, collection_name=None, points=None, **kw):
+        self.ops.append("upsert-start")
+        if self.block_first_upsert and not self._upsert_blocked_once:
+            self._upsert_blocked_once = True
+            self.upsert_entered.set()
+            self.release_upserts.wait(timeout=10)
+        self.ops.append("upsert-end")
 
     def query_points(self, collection_name=None, query=None, limit=None, **kw):
         self.query_kwargs = {"limit": limit, **kw}
@@ -152,6 +168,67 @@ class DeleteBySourceTests(unittest.TestCase):
         storage.delete_by_source("doc.pdf")
         self.assertTrue(client.created)
         self.assertTrue(client.deleted)
+
+
+class ReplaceBySourceTests(unittest.TestCase):
+    def _blocking_storage(self):
+        client = FakeQdrantClient(
+            exists=True, size=3072, payload_schema={"source": object()}
+        )
+        client.block_first_upsert = True
+        return make_storage(client, dim=3072), client
+
+    def test_same_source_replacements_do_not_interleave(self):
+        storage, client = self._blocking_storage()
+        errors = []
+
+        def run(tag):
+            try:
+                storage.replace_by_source(
+                    "doc.pdf", [tag], [[0.1]], [{"source": "doc.pdf", "text": tag}]
+                )
+            except Exception as exc:  # pragma: no cover - failure detail
+                errors.append(exc)
+
+        first = threading.Thread(target=run, args=("a",))
+        second = threading.Thread(target=run, args=("b",))
+        first.start()
+        self.assertTrue(client.upsert_entered.wait(timeout=5))
+        second.start()
+        time.sleep(0.3)
+        # Second replacement must be waiting: no second delete yet.
+        self.assertEqual(client.ops, ["delete", "upsert-start"])
+        client.release_upserts.set()
+        first.join(timeout=5)
+        second.join(timeout=5)
+        self.assertEqual(errors, [])
+        self.assertEqual(
+            client.ops,
+            ["delete", "upsert-start", "upsert-end", "delete", "upsert-start", "upsert-end"],
+        )
+
+    def test_different_sources_run_in_parallel(self):
+        storage, client = self._blocking_storage()
+        errors = []
+
+        def run(source, tag):
+            try:
+                storage.replace_by_source(
+                    source, [tag], [[0.1]], [{"source": source, "text": tag}]
+                )
+            except Exception as exc:  # pragma: no cover - failure detail
+                errors.append(exc)
+
+        first = threading.Thread(target=run, args=("doc.pdf", "a"))
+        first.start()
+        self.assertTrue(client.upsert_entered.wait(timeout=5))
+        other = threading.Thread(target=run, args=("other.pdf", "b"))
+        other.start()
+        other.join(timeout=5)
+        self.assertFalse(other.is_alive())
+        client.release_upserts.set()
+        first.join(timeout=5)
+        self.assertEqual(errors, [])
 
 
 class FakeEmbedClient:
