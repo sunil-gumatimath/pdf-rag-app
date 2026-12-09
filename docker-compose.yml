@@ -1,8 +1,14 @@
+# Local development stack (Inngest dev server, loopback ports).
+# Not a production topology: see "Production Notes" in the README.
 name: pdf-rag
 
 services:
   qdrant:
     image: qdrant/qdrant:v1.20.3
+    restart: unless-stopped
+    # Loopback-only, no key by default. To secure it, add
+    # QDRANT__SERVICE__API_KEY to this service's environment and set
+    # QDRANT_API_KEY in .env to the same value.
     ports:
       - "127.0.0.1:6333:6333"
     volumes:
@@ -10,6 +16,7 @@ services:
 
   api:
     build: .
+    restart: unless-stopped
     env_file: .env
     environment:
       QDRANT_URL: http://qdrant:6333
@@ -26,6 +33,7 @@ services:
 
   inngest:
     image: inngest/inngest:v1.53.0
+    restart: unless-stopped
     command: ["inngest", "dev", "-u", "http://api:8000/api/inngest", "--no-discovery"]
     ports:
       - "127.0.0.1:8288:8288"
@@ -34,10 +42,19 @@ services:
 
   ui:
     build: .
+    restart: unless-stopped
     command: ["streamlit", "run", "streamlit_app.py", "--server.address=0.0.0.0", "--server.port=8501"]
-    env_file: .env
+    # No env_file on purpose: the UI gets only the variables it uses,
+    # never GOOGLE_API_KEY or Qdrant credentials. Values interpolate
+    # from the project .env (Compose reads it for substitution).
     environment:
-      QDRANT_URL: http://qdrant:6333
+      INNGEST_IS_PRODUCTION: ${INNGEST_IS_PRODUCTION:-false}
+      INNGEST_SIGNING_KEY: ${INNGEST_SIGNING_KEY:-}
+      INNGEST_EVENT_KEY: ${INNGEST_EVENT_KEY:-}
+      DOCUMENTS_TOKEN: ${DOCUMENTS_TOKEN:-}
+      MAX_PDF_FILE_BYTES: ${MAX_PDF_FILE_BYTES:-26214400}
+      MAX_QUESTION_CHARS: ${MAX_QUESTION_CHARS:-1000}
+      MAX_TOP_K: ${MAX_TOP_K:-20}
       # SDK -> dev server (overrides the 127.0.0.1 default baked into the SDK)
       INNGEST_BASE_URL: http://inngest:8288
       # Streamlit's own run-output polling

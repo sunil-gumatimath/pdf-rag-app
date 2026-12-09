@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -10,11 +11,12 @@ from pathlib import Path
 import streamlit as st
 from dotenv import load_dotenv
 
-from config import ensure_runtime_ready, safe_upload_path, sanitize_upload_filename
+from config import ensure_ui_runtime_ready, safe_upload_path, sanitize_upload_filename
 from custom_types import QueryPDFEventData
 
 load_dotenv()
-settings = ensure_runtime_ready()
+# UI-only settings: no GOOGLE_API_KEY / Qdrant credentials in this process.
+settings = ensure_ui_runtime_ready()
 logger = logging.getLogger("streamlit_app")
 
 REQUEST_TIMEOUT_SECONDS = 5.0
@@ -83,9 +85,26 @@ def save_uploaded_pdf(file) -> tuple[Path, str]:
     ext = safe_name[-4:]
     stem = safe_name[:-4][:218]
     unique_name = f"{uuid.uuid4().hex}_{stem}{ext}"
-    file_path = safe_upload_path(unique_name)
+    file_path = safe_upload_path(unique_name, settings.uploads_dir)
     file_path.write_bytes(file_bytes)
     return file_path, safe_name
+
+
+def resolve_ingest_target(
+    uploaded, failed_detail: tuple[Path, str] | None
+) -> tuple[Path, str]:
+    """Reuse the file the worker kept after a failed run, if it still exists.
+
+    Retry previously saved a second copy and orphaned the first in
+    uploads/ forever. A kept file that the worker has since deleted
+    (ingest actually succeeded after our timeout) falls back to saving
+    a fresh copy; re-ingesting is idempotent by deterministic ids.
+    """
+    if failed_detail is not None:
+        path, source_name = failed_detail
+        if Path(path).exists():
+            return Path(path), source_name
+    return save_uploaded_pdf(uploaded)
 
 
 def send_rag_ingest_event(pdf_path: Path, source_name: str) -> str:
@@ -97,6 +116,12 @@ def send_rag_ingest_event(pdf_path: Path, source_name: str) -> str:
 
 def _api_base() -> str:
     return os.environ.get("API_BASE_URL", "http://127.0.0.1:8000").rstrip("/")
+
+
+def _documents_headers() -> dict:
+    if settings.documents_token:
+        return {"Authorization": f"Bearer {settings.documents_token}"}
+    return {}
 
 
 def _inngest_api_base() -> str:
@@ -120,8 +145,6 @@ def wait_for_run_output(
     timeout_s: float = RUN_OUTPUT_TIMEOUT_SECONDS,
     poll_interval_s: float = RUN_OUTPUT_POLL_INTERVAL_SECONDS,
 ) -> dict:
-    import time
-
     start = time.time()
     last_status = None
 
@@ -160,8 +183,11 @@ if uploaded is not None:
         st.session_state["processed_uploads"] = set()
     if "failed_uploads" not in st.session_state:
         st.session_state["failed_uploads"] = set()
+    if "failed_upload_details" not in st.session_state:
+        st.session_state["failed_upload_details"] = {}
     processed_uploads = st.session_state["processed_uploads"]
     failed_uploads = st.session_state["failed_uploads"]
+    failed_details = st.session_state["failed_upload_details"]
     if upload_key in failed_uploads:
         st.error("Ingestion of this file failed earlier in this session.")
         if st.button("Retry ingestion", key=f"retry_{upload_key}"):
@@ -174,7 +200,9 @@ if uploaded is not None:
         source_name = ""
         try:
             with st.spinner("Uploading and triggering ingestion..."):
-                path, source_name = save_uploaded_pdf(uploaded)
+                path, source_name = resolve_ingest_target(
+                    uploaded, failed_details.get(upload_key)
+                )
                 try:
                     event_id = send_rag_ingest_event(path, source_name)
                 except urllib.error.HTTPError as exc:
@@ -190,10 +218,14 @@ if uploaded is not None:
                     event_id, timeout_s=INGEST_RUN_TIMEOUT_SECONDS
                 )
             processed_uploads.add(upload_key)
+            failed_details.pop(upload_key, None)
             st.success(f"Ingested: {source_name}")
             st.caption("You can upload another PDF if you like.")
         except Exception as exc:
             failed_uploads.add(upload_key)
+            if path is not None:
+                # Keep the exact file for Retry instead of re-saving a copy.
+                failed_details[upload_key] = (path, source_name)
             logger.exception("Ingestion failed")
             st.error(
                 str(exc)
@@ -204,8 +236,11 @@ if uploaded is not None:
 st.divider()
 st.subheader("Your documents")
 try:
+    list_request = urllib.request.Request(
+        f"{_api_base()}/documents", headers=_documents_headers()
+    )
     with urllib.request.urlopen(
-        f"{_api_base()}/documents", timeout=REQUEST_TIMEOUT_SECONDS
+        list_request, timeout=REQUEST_TIMEOUT_SECONDS
     ) as response:
         documents = json.loads(response.read().decode("utf-8")).get("documents", [])
 except Exception:
@@ -220,12 +255,15 @@ if documents:
             try:
                 quoted = urllib.parse.quote(doc["source"], safe="")
                 request = urllib.request.Request(
-                    f"{_api_base()}/documents/{quoted}", method="DELETE"
+                    f"{_api_base()}/documents/{quoted}",
+                    method="DELETE",
+                    headers=_documents_headers(),
                 )
                 with urllib.request.urlopen(request, timeout=30) as del_response:
                     del_response.read()
                 st.rerun()
             except Exception:
+                logger.exception("Delete document failed")
                 st.error("Delete failed. See the terminal log for details.")
 else:
     st.caption("No documents ingested yet.")

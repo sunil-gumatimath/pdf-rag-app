@@ -1,4 +1,5 @@
 import asyncio
+import hmac
 import ipaddress
 import logging
 import uuid
@@ -21,11 +22,15 @@ from custom_types import (
 )
 from data_loader import embed_texts, get_gemini_client, load_and_chunk_pdf
 from rate_limit import SQLiteRateLimiter
-from vector_db import QdrantStorage
+from vector_db import QdrantConfigError, QdrantStorage
 
 load_dotenv()
 settings = ensure_runtime_ready()
 
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+)
 logger = logging.getLogger("rag_app")
 
 inngest_client = inngest.Inngest(
@@ -101,9 +106,23 @@ async def protect_inngest_webhook(request: Request, call_next):
     client_host = request.client.host if request.client else None
 
     if path.startswith("/api/inngest") or path.startswith("/documents"):
-        # Webhooks rely on Inngest signature verification in production, but
-        # /documents has no other auth: keep it localhost-only in every mode.
         is_documents = path.startswith("/documents")
+        # In production the Inngest SDK verifies the webhook signature
+        # downstream. Trusting source IPs for POSTs would cap every
+        # invocation behind the shared Inngest/proxy bucket at the
+        # default limit, so signed webhooks skip IP trust + limiting.
+        is_signed_webhook = (
+            path.startswith("/api/inngest")
+            and request.method == "POST"
+            and settings.inngest_is_production
+        )
+        if is_signed_webhook:
+            return await call_next(request)
+
+        # /documents has no other auth: keep it localhost-only in every
+        # mode, plus a token (required in production settings). The
+        # token is what actually protects it behind a TLS proxy, where
+        # every caller otherwise looks like localhost.
         if (
             is_documents or not settings.inngest_is_production
         ) and not _is_localhost_client(client_host):
@@ -114,8 +133,34 @@ async def protect_inngest_webhook(request: Request, call_next):
                 },
             )
 
-        rate_key = f"{client_host or 'unknown'}:{request.method}:{path}"
-        if not rate_limiter.allow(rate_key):
+        if is_documents and settings.documents_token:
+            auth = request.headers.get("authorization", "")
+            presented = (
+                auth[7:]
+                if auth.lower().startswith("bearer ")
+                else request.headers.get("x-documents-token", "")
+            )
+            if not hmac.compare_digest(presented, settings.documents_token):
+                return JSONResponse(
+                    status_code=401,
+                    content={"detail": "Missing or invalid documents token."},
+                )
+
+        # Normalize /documents/{source} so every delete shares one bucket
+        # instead of getting a fresh budget per distinct path.
+        bucket_path = "/documents/*" if path.startswith("/documents/") else path
+        rate_key = f"{client_host or 'unknown'}:{request.method}:{bucket_path}"
+        try:
+            # allow() does blocking SQLite I/O; keep it off the event loop
+            # (a slow/locked DB must not stall /health or every request).
+            allowed = await asyncio.to_thread(rate_limiter.allow, rate_key)
+        except Exception:
+            logger.exception("Rate limiter unavailable")
+            return JSONResponse(
+                status_code=503,
+                content={"detail": "Rate limiter unavailable. Retry later."},
+            )
+        if not allowed:
             return JSONResponse(
                 status_code=429,
                 content={"detail": "Rate limit exceeded. Please retry later."},
@@ -141,23 +186,38 @@ async def rag_ingest_pdf(ctx: inngest.Context):
         pages = [page for _text, page in chunk_tuples]
         source_id = event_data.source_id or upload_path.name
 
-        vecs = await asyncio.to_thread(embed_texts, chunks)
-        if len(vecs) != len(chunks):
-            raise RuntimeError(
-                "Embedding generation did not return one vector per chunk."
-            )
-
-        ids = [
-            str(uuid.uuid5(uuid.NAMESPACE_URL, f"{source_id}:{i}"))
-            for i in range(len(chunks))
-        ]
-        payloads = []
-        for i, chunk in enumerate(chunks):
-            payloads.append({"source": source_id, "text": chunk, "page": pages[i]})
-
         def _replace_points():
             store = QdrantStorage()
-            store.replace_by_source(source_id, ids, vecs, payloads)
+
+            def batches():
+                # Embed + yield one batch at a time so a large document's
+                # vectors never all sit in memory (or one giant upsert).
+                for start in range(0, len(chunks), 100):
+                    batch_chunks = chunks[start : start + 100]
+                    vecs = embed_texts(batch_chunks)
+                    if len(vecs) != len(batch_chunks):
+                        raise RuntimeError(
+                            "Embedding generation did not return one vector per chunk."
+                        )
+                    ids = [
+                        str(
+                            uuid.uuid5(
+                                uuid.NAMESPACE_URL, f"{source_id}:{start + i}"
+                            )
+                        )
+                        for i in range(len(batch_chunks))
+                    ]
+                    payloads = [
+                        {
+                            "source": source_id,
+                            "text": chunk,
+                            "page": pages[start + i],
+                        }
+                        for i, chunk in enumerate(batch_chunks)
+                    ]
+                    yield ids, vecs, payloads
+
+            store.replace_by_source_batches(source_id, batches())
 
         await asyncio.to_thread(_replace_points)
         return RAGUpsertResult(ingested=len(chunks))
@@ -189,7 +249,8 @@ async def rag_query_pdf_ai(ctx: inngest.Context):
             found["sources_by_context"],
             settings.max_context_chars,
         )
-        sources = sorted({s for s in kept_sources if s})
+        # Relevance order, not alphabetical: first-seen chunk wins.
+        sources = list(dict.fromkeys(s for s in kept_sources if s))
         return RAGSearchResult(contexts=contexts, sources=sources)
 
     async def _generate(
@@ -223,7 +284,8 @@ async def rag_query_pdf_ai(ctx: inngest.Context):
                         "Do not invent facts."
                     ),
                     max_output_tokens=1024,
-                    temperature=0.2,
+                    # No temperature: it is deprecated on current Gemini
+                    # Flash models and pinning it risks API breakage.
                 ),
             )
 
@@ -278,7 +340,7 @@ async def delete_document(source: str):
 @app.get("/health")
 async def health_check():
     try:
-        qdrant_ok = await asyncio.to_thread(lambda: QdrantStorage().ping())
+        qdrant_ok = await asyncio.to_thread(lambda: QdrantStorage().health_check())
     except Exception:
         logger.exception("Health check failed: Qdrant unavailable")
         qdrant_ok = False
@@ -287,6 +349,16 @@ async def health_check():
             status_code=503, content={"status": "error", "qdrant": "unavailable"}
         )
     return {"status": "ok", "qdrant": "ok"}
+
+
+@app.exception_handler(QdrantConfigError)
+async def qdrant_config_error_handler(_: Request, exc: QdrantConfigError):
+    # Server misconfiguration (e.g. EMBED_DIM vs collection size), not a
+    # bad request: say 503 and keep the detail in the log only.
+    logger.error("Qdrant configuration error: %s", exc)
+    return JSONResponse(
+        status_code=503, content={"detail": "Service misconfigured."}
+    )
 
 
 @app.exception_handler(ValueError)

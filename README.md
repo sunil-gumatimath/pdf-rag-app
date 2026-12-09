@@ -85,10 +85,10 @@ This project includes several security-focused protections:
 - PDF header and file-size checks
 - query length and retrieval-count limits
 - localhost-only validation for the Inngest API base in dev mode (cloud URLs allowed in production)
-- `/documents` list/delete restricted to localhost/Docker-bridge callers in every mode (the webhook alone relies on Inngest signature verification in production)
+- `/documents` list/delete restricted to localhost/Docker-bridge callers in every mode, plus a `DOCUMENTS_TOKEN` bearer token (required in production mode, so a TLS proxy that makes every caller look like localhost still cannot delete documents unauthenticated)
 - published Docker ports bound to 127.0.0.1 in Compose and in the manual commands below
 - strict boolean parsing: an invalid INNGEST_IS_PRODUCTION value fails startup instead of silently disabling production mode
-- request throttling with a persistent local SQLite-backed counter, per caller IP on `/api/inngest` and `/documents` (behind a proxy, all clients share the proxy's bucket; the in-process lock means the limit is per API process)
+- request throttling with a persistent local SQLite-backed counter, per caller IP on `/api/inngest` and `/documents` (behind a proxy, all clients share the proxy's bucket; the in-process lock means the limit is per API process). The limiter runs off the event loop and fails closed with 503 if its database errors. Signed Inngest webhook POSTs in production are exempt — the SDK verifies their signature, and every invocation would otherwise share one bucket behind Inngest's/proxy IPs
 - optional Qdrant API key support
 - reduced prompt-injection risk through context limiting and stricter model instructions
 
@@ -97,6 +97,7 @@ Keep in mind:
 - prompt injection in RAG systems can be reduced, but never fully eliminated
 - local development defaults are not a substitute for production network security
 - uploaded PDFs should still be treated as untrusted content
+- this is a single-user design: one global Qdrant collection, documents identified by file name (re-uploading the same name replaces it), and every query searches every document. Do not expose one deployment to multiple users without adding per-user isolation and authentication first
 
 ## Prerequisites
 
@@ -136,8 +137,8 @@ Then update it with your local values.
 ### 4. Minimum local `.env`
 
 ```/dev/null/example.env#L1-11
-GOOGLE_API_KEY=your_google_ai_api_key_here
-LLM_MODEL=gemini-3-flash-preview
+GOOGLE_API_KEY=your_google_api_key_here
+LLM_MODEL=gemini-3.6-flash
 EMBED_MODEL=gemini-embedding-001
 QDRANT_URL=http://127.0.0.1:6333
 QDRANT_COLLECTION=docs
@@ -220,8 +221,8 @@ The Streamlit UI will:
 2. validate the file name, extension, size, and PDF header
 3. trigger an Inngest ingestion event and wait for the run to finish (up to 10 minutes for large files)
 4. extract and chunk the document
-5. embed chunks with Gemini
-6. store vectors in Qdrant, replacing any previous version stored under the same file name
+5. embed chunks with Gemini (in batches; documents over `MAX_PDF_PAGES` or `MAX_CHUNKS_PER_PDF` are rejected before any embedding is paid for)
+6. store vectors in Qdrant in batches, replacing any previous version stored under the same file name
 7. show success only after ingestion completes; on failure the UI reports the error and the worker keeps the file in uploads/ for a retry
 
 The UI ingests each selected file once per session. If ingestion fails, use the Retry ingestion button instead of re-selecting the file — failed uploads are not resent automatically on page interactions. To replace a document, upload a changed copy under the same file name.
@@ -239,7 +240,7 @@ The query flow will:
 
 ## Documents
 
-The API lists ingested documents at `GET /documents` (source file name and chunk count per document) and deletes one with `DELETE /documents/{source}`, which removes its chunks from Qdrant. The Streamlit UI shows the same list under "Your documents" with a Delete button per file. Both endpoints only accept localhost/Docker-bridge callers, in every mode, so keep the API bound to loopback (as Compose does) or behind equivalent protections.
+The API lists ingested documents at `GET /documents` (source file name and chunk count per document) and deletes one with `DELETE /documents/{source}`, which removes its chunks from Qdrant. The Streamlit UI shows the same list under "Your documents" with a Delete button per file. Both endpoints only accept localhost/Docker-bridge callers, in every mode, and require the `DOCUMENTS_TOKEN` bearer token when one is configured (mandatory in production mode). Keep the API bound to loopback (as Compose does) or behind equivalent protections.
 
 ## Event Models
 
@@ -275,7 +276,8 @@ The API lists ingested documents at `GET /documents` (source file name and chunk
 | `INNGEST_APP_ID` | No | Inngest app identifier |
 | `INNGEST_IS_PRODUCTION` | No | Enables production behavior for Inngest. Must be a recognized boolean (1/0, true/false, yes/no, on/off); invalid values fail startup |
 | `INNGEST_SIGNING_KEY` | Production only | Required when production mode is enabled |
-| `INNGEST_EVENT_KEY` | No | Optional event key for hosted Inngest usage |
+| `INNGEST_EVENT_KEY` | Production only | Event key the Streamlit UI sends events with; required when `INNGEST_IS_PRODUCTION=true` |
+| `DOCUMENTS_TOKEN` | Production only | Bearer token required on `GET`/`DELETE /documents`; required when `INNGEST_IS_PRODUCTION=true`. The UI sends it automatically from the same `.env` |
 | `INNGEST_API_BASE` | No | Inngest API base polled by Streamlit for run output. Localhost-only in dev mode; Inngest Cloud URLs are allowed when `INNGEST_IS_PRODUCTION=true` |
 | `INNGEST_BASE_URL` | No | Event intake base URL Streamlit posts events to. When unset, the UI derives it from `INNGEST_API_BASE` in dev mode and uses `https://inn.gs` in production |
 | `QDRANT_URL` | No | Qdrant base URL |
@@ -283,8 +285,10 @@ The API lists ingested documents at `GET /documents` (source file name and chunk
 | `QDRANT_COLLECTION` | No | Qdrant collection name |
 | `EMBED_MODEL` | No | Embedding model name |
 | `EMBED_DIM` | No | Embedding vector size, sent to Gemini as `output_dimensionality` (128-3072; Google recommends 768, 1536, or 3072). Must match the Qdrant collection's vector size |
-| `LLM_MODEL` | No | Gemini model used for answer generation |
+| `LLM_MODEL` | No | Gemini model used for answer generation (default `gemini-3.6-flash`, a stable model — pin a stable name in production) |
 | `MAX_PDF_FILE_BYTES` | No | Maximum allowed upload size in bytes. A legacy `MAX_PDF_FILE_MB` is also accepted; `MAX_PDF_FILE_BYTES` takes precedence when both are set |
+| `MAX_PDF_PAGES` | No | Maximum pages per PDF; larger documents are rejected before embedding |
+| `MAX_CHUNKS_PER_PDF` | No | Maximum chunks per PDF; larger documents are rejected before embedding |
 | `MAX_QUESTION_CHARS` | No | Maximum question length; longer questions are truncated |
 | `MAX_CONTEXT_CHARS` | No | Maximum context length passed to the model |
 | `MAX_TOP_K` | No | Maximum retrieval count; larger requests are clamped to this value |
@@ -317,7 +321,9 @@ Files you should commit:
 Before deploying to production:
 
 - set `INNGEST_IS_PRODUCTION=true`
-- set a valid `INNGEST_SIGNING_KEY`
+- set a valid `INNGEST_SIGNING_KEY`, `INNGEST_EVENT_KEY`, and `DOCUMENTS_TOKEN` (startup fails without each of them)
+- note that `docker-compose.yml` is a local development stack (Inngest dev server). To secure its Qdrant, add `QDRANT__SERVICE__API_KEY` to the `qdrant` service environment and set `QDRANT_API_KEY` in `.env` to the same value
+- after upgrading the Docker image (containers now run as uid 10001), an existing `uploads` volume may need a one-time `chown`: `docker run --rm -v pdf-rag_uploads:/app/uploads alpine chown -R 10001:10001 /app/uploads`
 - put the FastAPI app behind TLS
 - restrict public access with network-level protections
 - secure Qdrant with an API key if it is exposed outside localhost
@@ -335,7 +341,7 @@ Run the unit tests from the repo root after `uv sync`:
 uv run python -m unittest discover -s tests -t . -v
 ```
 
-`tests/test_core.py` covers settings validation, event models, filename sanitization, and the rate limiter. `tests/test_services.py` covers embedding configuration, Qdrant replacement ordering and concurrency, payload indexing, search threshold and page labels, document listing, the `/documents` auth middleware, Streamlit upload validation and run-status handling, PDF text extraction (including junk-prefixed files), and context truncation. The service tests use the real `llama_index` and `qdrant_client` packages when they import cleanly, and install minimal stand-ins for those imports when they do not.
+`tests/test_core.py` covers settings validation (including production requirements, embedding-dimension range, PDF caps, and UI settings without a Google key), event models, filename sanitization, and the rate limiter. `tests/test_services.py` covers embedding configuration, batching, and strict input validation, PDF page/chunk caps and text extraction (including junk-prefixed files), Qdrant replacement ordering, concurrency, batched upsert, payload indexing, dimension checks, search threshold and page labels, facet-based document listing, the `/documents` token/IP middleware and rate-limit paths, `/health`, Streamlit upload validation, retry-file reuse, run-status handling, and context truncation. The service tests use the real `llama_index` and `qdrant_client` packages when they import cleanly, and install minimal stand-ins for those imports when they do not.
 
 ## Troubleshooting
 
@@ -374,7 +380,8 @@ Usually this means one of the following:
 ### Upload issues
 
 - confirm the uploaded file is a real PDF
-- check the file size against `MAX_PDF_FILE_BYTES`
+- "No extractable text was found in PDF" means the PDF is scanned/images-only (or encrypted): there is no OCR, so run it through an OCR tool first
+- check the file size against `MAX_PDF_FILE_BYTES`, and page/chunk counts against `MAX_PDF_PAGES` / `MAX_CHUNKS_PER_PDF`
 - ensure the uploads directory is writable
 - large files can take several minutes to ingest; the UI waits up to 10 minutes and reports failure instead of success if the run fails — check the FastAPI and Inngest logs, then use the Retry ingestion button in the UI (failed uploads are not resent automatically on page interactions)
 - on a definite intake rejection (HTTP 4xx) the saved copy is cleaned up; on timeouts or ambiguous errors it is kept in `uploads/`, because the event may already have been accepted
