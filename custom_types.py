@@ -6,6 +6,10 @@ MAX_SOURCE_ID_LENGTH = 255
 MIN_TOP_K = 1
 
 
+def _clean_str_list(value: list[str]) -> list[str]:
+    return [item.strip() for item in value if isinstance(item, str) and item.strip()]
+
+
 class RAGUpsertResult(BaseModel):
     ingested: int = Field(ge=0)
 
@@ -19,16 +23,12 @@ class RAGSearchResult(BaseModel):
     @field_validator("contexts")
     @classmethod
     def validate_contexts(cls, value: list[str]) -> list[str]:
-        return [
-            item.strip() for item in value if isinstance(item, str) and item.strip()
-        ]
+        return _clean_str_list(value)
 
     @field_validator("sources")
     @classmethod
     def validate_sources(cls, value: list[str]) -> list[str]:
-        return [
-            item.strip() for item in value if isinstance(item, str) and item.strip()
-        ]
+        return _clean_str_list(value)
 
 
 class RAGQueryResult(BaseModel):
@@ -46,9 +46,7 @@ class RAGQueryResult(BaseModel):
     @field_validator("sources")
     @classmethod
     def validate_sources(cls, value: list[str]) -> list[str]:
-        return [
-            item.strip() for item in value if isinstance(item, str) and item.strip()
-        ]
+        return _clean_str_list(value)
 
 
 class IngestPDFEventData(BaseModel):

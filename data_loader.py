@@ -62,11 +62,18 @@ def _validate_pdf_path(path: str | Path) -> Path:
 
 def load_and_chunk_pdf(path: str | Path) -> list[tuple[str, int]]:
     pdf_path = _validate_pdf_path(path)
+    settings = get_settings()
     reader = PdfReader(str(pdf_path))
     splitter = _get_splitter()
 
     chunks: list[tuple[str, int]] = []
     for page_number, page in enumerate(reader.pages, start=1):
+        # Fail fast on oversized documents, before paying to embed them.
+        if page_number > settings.max_pdf_pages:
+            raise ValueError(
+                f"PDF exceeds the maximum allowed page count of "
+                f"{settings.max_pdf_pages} pages."
+            )
         text = (page.extract_text() or "").strip()
         if not text:
             continue
@@ -74,6 +81,11 @@ def load_and_chunk_pdf(path: str | Path) -> list[tuple[str, int]]:
             cleaned = chunk.strip()
             if cleaned:
                 chunks.append((cleaned, page_number))
+                if len(chunks) > settings.max_chunks_per_pdf:
+                    raise ValueError(
+                        f"PDF exceeds the maximum allowed chunk count of "
+                        f"{settings.max_chunks_per_pdf} chunks."
+                    )
 
     if not chunks:
         raise ValueError(f"No extractable text was found in PDF: {pdf_path.name}")
@@ -84,11 +96,13 @@ def load_and_chunk_pdf(path: str | Path) -> list[tuple[str, int]]:
 def embed_texts(
     texts: list[str], task_type: str = "RETRIEVAL_DOCUMENT"
 ) -> list[list[float]]:
-    cleaned_texts = [
-        text.strip() for text in texts if isinstance(text, str) and text.strip()
-    ]
-    if not cleaned_texts:
-        raise ValueError("At least one non-empty text input is required for embedding.")
+    # Reject instead of dropping: silently filtering would misalign
+    # vectors with their source texts for any caller that zips them.
+    if not texts or any(
+        not isinstance(text, str) or not text.strip() for text in texts
+    ):
+        raise ValueError("Every text input for embedding must be a non-empty string.")
+    cleaned_texts = [text.strip() for text in texts]
 
     settings = get_settings()
     client = get_gemini_client()

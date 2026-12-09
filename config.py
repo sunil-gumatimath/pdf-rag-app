@@ -11,6 +11,8 @@ PROJECT_ROOT = Path(__file__).resolve().parent
 
 DEFAULT_UPLOADS_DIR_NAME = "uploads"
 DEFAULT_MAX_PDF_FILE_BYTES = 25 * 1024 * 1024
+DEFAULT_MAX_PDF_PAGES = 1000
+DEFAULT_MAX_CHUNKS_PER_PDF = 5000
 DEFAULT_MAX_QUESTION_CHARS = 1000
 DEFAULT_MAX_CONTEXT_CHARS = 12000
 DEFAULT_MAX_TOP_K = 20
@@ -23,7 +25,7 @@ DEFAULT_QDRANT_COLLECTION = "docs"
 DEFAULT_INNGEST_APP_ID = "rag_app"
 DEFAULT_EMBED_MODEL = "gemini-embedding-001"
 DEFAULT_EMBED_DIM = 3072
-DEFAULT_LLM_MODEL = "gemini-3-flash-preview"
+DEFAULT_LLM_MODEL = "gemini-3.6-flash"
 
 
 def _get_bool(name: str, default: bool = False) -> bool:
@@ -88,6 +90,7 @@ class Settings:
     inngest_is_production: bool
     inngest_signing_key: str | None
     inngest_event_key: str | None
+    documents_token: str | None
     inngest_api_base: str
     qdrant_url: str
     qdrant_api_key: str | None
@@ -98,6 +101,8 @@ class Settings:
     uploads_dir: Path
     rate_limit_db_path: Path
     max_pdf_file_bytes: int
+    max_pdf_pages: int
+    max_chunks_per_pdf: int
     max_question_chars: int
     max_context_chars: int
     max_top_k: int
@@ -116,6 +121,7 @@ def get_settings() -> Settings:
         inngest_is_production=_get_bool("INNGEST_IS_PRODUCTION", False),
         inngest_signing_key=_get_optional_str("INNGEST_SIGNING_KEY"),
         inngest_event_key=_get_optional_str("INNGEST_EVENT_KEY"),
+        documents_token=_get_optional_str("DOCUMENTS_TOKEN"),
         inngest_api_base=_get_str("INNGEST_API_BASE", DEFAULT_INNGEST_API_BASE),
         qdrant_url=_get_str("QDRANT_URL", DEFAULT_QDRANT_URL),
         qdrant_api_key=_get_optional_str("QDRANT_API_KEY"),
@@ -129,6 +135,10 @@ def get_settings() -> Settings:
             "RATE_LIMIT_DB_PATH",
         ),
         max_pdf_file_bytes=_get_max_pdf_file_bytes(),
+        max_pdf_pages=_get_int("MAX_PDF_PAGES", DEFAULT_MAX_PDF_PAGES),
+        max_chunks_per_pdf=_get_int(
+            "MAX_CHUNKS_PER_PDF", DEFAULT_MAX_CHUNKS_PER_PDF
+        ),
         max_question_chars=_get_int("MAX_QUESTION_CHARS", DEFAULT_MAX_QUESTION_CHARS),
         max_context_chars=_get_int("MAX_CONTEXT_CHARS", DEFAULT_MAX_CONTEXT_CHARS),
         max_top_k=_get_int("MAX_TOP_K", DEFAULT_MAX_TOP_K),
@@ -165,11 +175,33 @@ def validate_settings(settings: Settings) -> None:
             "INNGEST_SIGNING_KEY is required when INNGEST_IS_PRODUCTION=true."
         )
 
-    if settings.embedding_dim <= 0:
-        raise ValueError("EMBED_DIM must be greater than 0.")
+    if settings.inngest_is_production and not settings.inngest_event_key:
+        raise ValueError(
+            "INNGEST_EVENT_KEY is required when INNGEST_IS_PRODUCTION=true"
+            " (the Streamlit UI sends events with it)."
+        )
+
+    if settings.inngest_is_production and not settings.documents_token:
+        raise ValueError(
+            "DOCUMENTS_TOKEN is required when INNGEST_IS_PRODUCTION=true"
+            " (it protects /documents behind any proxy, where every"
+            " caller otherwise looks like localhost)."
+        )
+
+    if not 128 <= settings.embedding_dim <= 3072:
+        raise ValueError(
+            "EMBED_DIM must be between 128 and 3072 (the supported"
+            " output sizes for the embedding model)."
+        )
 
     if settings.max_pdf_file_bytes <= 0:
         raise ValueError("MAX_PDF_FILE_BYTES must be greater than 0.")
+
+    if settings.max_pdf_pages <= 0:
+        raise ValueError("MAX_PDF_PAGES must be greater than 0.")
+
+    if settings.max_chunks_per_pdf <= 0:
+        raise ValueError("MAX_CHUNKS_PER_PDF must be greater than 0.")
 
     if settings.max_question_chars <= 0:
         raise ValueError("MAX_QUESTION_CHARS must be greater than 0.")
@@ -193,6 +225,71 @@ def validate_settings(settings: Settings) -> None:
     if not settings.inngest_is_production:
         _validate_localhost_url(settings.inngest_api_base, "INNGEST_API_BASE")
     _validate_http_url(settings.qdrant_url, "QDRANT_URL")
+
+
+@dataclass(frozen=True)
+class UISettings:
+    """Settings the Streamlit UI actually needs.
+
+    Deliberately excludes GOOGLE_API_KEY and the Qdrant credentials:
+    the UI only sends Inngest events, polls run output, saves uploads
+    to the shared folder, and calls /documents with DOCUMENTS_TOKEN.
+    """
+
+    inngest_is_production: bool
+    inngest_signing_key: str | None
+    inngest_event_key: str | None
+    documents_token: str | None
+    inngest_api_base: str
+    uploads_dir: Path
+    max_pdf_file_bytes: int
+    max_question_chars: int
+    max_top_k: int
+
+
+def load_ui_settings() -> UISettings:
+    settings = UISettings(
+        inngest_is_production=_get_bool("INNGEST_IS_PRODUCTION", False),
+        inngest_signing_key=_get_optional_str("INNGEST_SIGNING_KEY"),
+        inngest_event_key=_get_optional_str("INNGEST_EVENT_KEY"),
+        documents_token=_get_optional_str("DOCUMENTS_TOKEN"),
+        inngest_api_base=_get_str("INNGEST_API_BASE", DEFAULT_INNGEST_API_BASE),
+        uploads_dir=_resolve_project_path(
+            _get_str("UPLOADS_DIR", DEFAULT_UPLOADS_DIR_NAME), "UPLOADS_DIR"
+        ),
+        max_pdf_file_bytes=_get_max_pdf_file_bytes(),
+        max_question_chars=_get_int("MAX_QUESTION_CHARS", DEFAULT_MAX_QUESTION_CHARS),
+        max_top_k=_get_int("MAX_TOP_K", DEFAULT_MAX_TOP_K),
+    )
+    if settings.inngest_is_production and not settings.inngest_signing_key:
+        raise ValueError(
+            "INNGEST_SIGNING_KEY is required when INNGEST_IS_PRODUCTION=true"
+            " (run-output polling authenticates with it)."
+        )
+    if settings.inngest_is_production and not settings.inngest_event_key:
+        raise ValueError(
+            "INNGEST_EVENT_KEY is required when INNGEST_IS_PRODUCTION=true"
+            " (the UI sends events with it)."
+        )
+    if settings.max_pdf_file_bytes <= 0:
+        raise ValueError("MAX_PDF_FILE_BYTES must be greater than 0.")
+    if settings.max_question_chars <= 0:
+        raise ValueError("MAX_QUESTION_CHARS must be greater than 0.")
+    if settings.max_top_k <= 0:
+        raise ValueError("MAX_TOP_K must be greater than 0.")
+    _validate_http_url(settings.inngest_api_base, "INNGEST_API_BASE")
+    if not settings.inngest_is_production:
+        _validate_localhost_url(settings.inngest_api_base, "INNGEST_API_BASE")
+    return settings
+
+
+def ensure_ui_runtime_ready() -> UISettings:
+    try:
+        settings = load_ui_settings()
+    except ValueError as exc:
+        sys.exit(str(exc))
+    settings.uploads_dir.mkdir(parents=True, exist_ok=True)
+    return settings
 
 
 def _validate_http_url(value: str, env_name: str) -> None:
@@ -234,13 +331,15 @@ def sanitize_upload_filename(filename: str) -> str:
     return name
 
 
-def safe_upload_path(filename: str) -> Path:
-    settings = get_settings()
+def safe_upload_path(filename: str, uploads_dir: Path | None = None) -> Path:
+    # The UI passes its own uploads_dir so it never needs GOOGLE_API_KEY
+    # just to resolve a path; the API defaults to the shared settings.
+    base = (uploads_dir or get_settings().uploads_dir).resolve()
     safe_name = sanitize_upload_filename(filename)
-    path = (settings.uploads_dir / safe_name).resolve()
+    path = (base / safe_name).resolve()
 
     try:
-        path.relative_to(settings.uploads_dir)
+        path.relative_to(base)
     except ValueError as exc:
         raise ValueError("Unsafe upload path detected.") from exc
 

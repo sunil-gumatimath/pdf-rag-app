@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import threading
+from collections.abc import Iterable
+from functools import lru_cache
 
 from qdrant_client import QdrantClient
 from qdrant_client.models import (
@@ -16,6 +18,26 @@ from qdrant_client.models import (
 )
 
 from config import get_settings
+
+UPSERT_BATCH_SIZE = 256
+
+
+class QdrantConfigError(ValueError):
+    """Server-side misconfiguration (e.g. EMBED_DIM vs collection size).
+
+    Subclasses ValueError for existing callers, but main.py maps it to
+    503 instead of blaming the request with a 400.
+    """
+
+
+@lru_cache(maxsize=1)
+def _get_qdrant_client() -> QdrantClient:
+    settings = get_settings()
+    return QdrantClient(
+        url=settings.qdrant_url,
+        api_key=settings.qdrant_api_key,
+        timeout=30,
+    )
 
 
 class QdrantStorage:
@@ -37,18 +59,25 @@ class QdrantStorage:
         self.collection = settings.qdrant_collection
         self.dim = settings.embedding_dim
         self.score_threshold = settings.search_score_threshold
-        self.client = QdrantClient(
-            url=settings.qdrant_url,
-            api_key=settings.qdrant_api_key,
-            timeout=30,
-        )
+        self.client = _get_qdrant_client()
 
     def _verify_dim(self):
         info = self.client.get_collection(self.collection)
         vectors = info.config.params.vectors
+        if isinstance(vectors, dict):
+            raise QdrantConfigError(
+                f"Qdrant collection '{self.collection}' uses named vectors, "
+                "which this app does not support. Recreate the collection "
+                "with a single unnamed vector."
+            )
         size = getattr(vectors, "size", None)
-        if size is not None and size != self.dim:
-            raise ValueError(
+        if size is None:
+            raise QdrantConfigError(
+                f"Qdrant collection '{self.collection}' has an unsupported "
+                "vector configuration (no single vector size). Recreate it."
+            )
+        if size != self.dim:
+            raise QdrantConfigError(
                 f"Qdrant collection '{self.collection}' has vector size {size}, "
                 f"but EMBED_DIM is {self.dim}. Recreate the collection or fix EMBED_DIM."
             )
@@ -87,13 +116,23 @@ class QdrantStorage:
         self.client.get_collections()
         return True
 
+    def health_check(self) -> bool:
+        """Ping Qdrant and, if the collection exists, verify its dimension."""
+        self.ping()
+        if self.client.collection_exists(self.collection):
+            self._verify_dim()
+        return True
+
     def delete_by_source(self, source_id: str) -> None:
         with self._source_lock(source_id):
             self._delete_by_source_locked(source_id)
 
     def _delete_by_source_locked(self, source_id: str) -> None:
-        # Ensure first: a dimension mismatch must fail here, before any
-        # existing points are deleted.
+        # Nothing to delete (and nothing to create) when the collection
+        # does not exist yet. When it does, ensure first: a dimension
+        # mismatch must fail here, before any points are deleted.
+        if not self.client.collection_exists(self.collection):
+            return
         self._ensure_collection()
         self.client.delete(
             collection_name=self.collection,
@@ -140,14 +179,31 @@ class QdrantStorage:
         vectors: list[list[float]],
         payloads: list[dict],
     ) -> None:
-        # Upsert first, then delete stale points: a failed upsert leaves the
-        # old version intact. The whole pair is serialized per source, so
-        # concurrent replacements cannot interleave into a mix of versions.
+        self.replace_by_source_batches(source_id, [(ids, vectors, payloads)])
+
+    def replace_by_source_batches(
+        self,
+        source_id: str,
+        batches: Iterable[tuple[list[str], list[list[float]], list[dict]]],
+    ) -> None:
+        # Upsert every batch first, then delete stale points: a failed
+        # upsert leaves the old version intact. The whole sequence is
+        # serialized per source, so concurrent replacements cannot
+        # interleave into a mix of versions. Bounded-memory callers pass
+        # a generator that embeds + yields one batch at a time.
+        # Shortcut: a hard crash after the last upsert but before the
+        # stale sweep leaves old tail chunks searchable until the next
+        # replace of this source (Inngest retries the step, which sweeps);
+        # upgrade to a manifest-point reconcile only if that ever bites.
         with self._source_lock(source_id):
-            self.upsert(ids, vectors, payloads)
-            new_ids = set(ids)
+            new_ids: set[str] = set()
+            for ids, vectors, payloads in batches:
+                self.upsert(ids, vectors, payloads)
+                new_ids.update(ids)
             stale_ids = [
-                pid for pid in self._source_point_ids(source_id) if pid not in new_ids
+                pid
+                for pid in self._source_point_ids(source_id)
+                if pid not in new_ids
             ]
             if stale_ids:
                 self.client.delete(
@@ -165,11 +221,16 @@ class QdrantStorage:
             raise ValueError("ids, vectors, and payloads must have the same length.")
 
         self._ensure_collection()
-        points = [
-            PointStruct(id=ids[i], vector=vectors[i], payload=payloads[i])
-            for i in range(len(ids))
-        ]
-        self.client.upsert(collection_name=self.collection, points=points)
+        # Batch the HTTP requests: one giant upsert of a large document
+        # (thousands of 3072-dim vectors) blows past timeouts/payloads.
+        for start in range(0, len(ids), UPSERT_BATCH_SIZE):
+            points = [
+                PointStruct(
+                    id=ids[i], vector=vectors[i], payload=payloads[i]
+                )
+                for i in range(start, min(start + UPSERT_BATCH_SIZE, len(ids)))
+            ]
+            self.client.upsert(collection_name=self.collection, points=points)
 
     def search(self, query_vector: list[float], top_k: int = 5) -> dict[str, list[str]]:
         if top_k <= 0:
@@ -177,6 +238,10 @@ class QdrantStorage:
 
         if not self.client.collection_exists(self.collection):
             return {"contexts": [], "sources_by_context": []}
+
+        # Same fail-fast dimension check as the write paths, so a changed
+        # EMBED_DIM breaks queries loudly instead of as an opaque 400.
+        self._verify_dim()
 
         threshold = self.score_threshold
         results = self.client.query_points(
@@ -213,23 +278,29 @@ class QdrantStorage:
         if not self.client.collection_exists(self.collection):
             return []
 
+        # Server-side facet count: one call instead of scrolling every
+        # point in the collection on each UI interaction. exact=True
+        # because the default counts are sampled approximations.
+        response = self.client.facet(
+            collection_name=self.collection,
+            key="source",
+            limit=10000,
+            exact=True,
+        )
         counts: dict[str, int] = {}
-        offset = None
-        while True:
-            points, next_offset = self.client.scroll(
-                collection_name=self.collection,
-                limit=256,
-                offset=offset,
-                with_payload=["source"],
-            )
-            for point in points:
-                payload = getattr(point, "payload", None) or {}
-                source = payload.get("source")
-                if isinstance(source, str) and source.strip():
-                    key = source.strip()
-                    counts[key] = counts.get(key, 0) + 1
-            if next_offset is None:
-                break
-            offset = next_offset
+        # qdrant-client 1.17: FacetResponse.hits of FacetValueHit(value, count).
+        hits = getattr(response, "hits", None)
+        if hits is None:
+            hits = getattr(response, "points", []) or []
+        for hit in hits:
+            source = getattr(hit, "value", None) or getattr(hit, "key", None)
+            count = getattr(hit, "count", 0)
+            if (
+                isinstance(source, str)
+                and source.strip()
+                and isinstance(count, int)
+                and count > 0
+            ):
+                counts[source.strip()] = count
 
         return [{"source": s, "chunks": counts[s]} for s in sorted(counts)]
